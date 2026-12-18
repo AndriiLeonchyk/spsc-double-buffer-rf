@@ -4,6 +4,9 @@ shared_buffers/test_unit
 shared_buffers/test_tsan
 rf_monitor/rf_monitor
 rf_monitor/rf_monitor_tsan
+rf_monitor/test_ring
+rf_monitor/test_ring_tsan
+rf_monitor/tsan_display.log
 *.o
 
 # editor settings
@@ -11,6 +14,3 @@ rf_monitor/rf_monitor_tsan
 
 # personal notes, not part of the project
 SKILL.md
-rf_monitor/tsan_display.log
-rf_monitor/test_ring
-rf_monitor/test_ring_tsan
