@@ -6,7 +6,12 @@
  *                   if both slots are still busy at its deadline, the buffer is dropped
  *                   and counted as an overrun.
  *   "dsp" (reader)  takes the ready slot in place (zero-copy), computes spectra, releases
- *                   the slot, then runs detection and draws the waterfall.
+ *                   the slot, then runs detection and prepares waterfall rows.
+ *   "display"       draws those rows in the terminal. A terminal can be slow to take
+ *                   output; in its own thread that slows only the picture, never the DSP.
+ *                   The DSP thread hands rows over with a try-lock: if the display is
+ *                   still busy, the DSP keeps adding to the same row (max-hold) and offers
+ *                   it again on the next buffer, so it never waits for the terminal.
  *
  * Options:
  *   -s SPEED  time scale: 1 = real time (80 MS/s, default), 0.1 = slow motion,
@@ -37,11 +42,27 @@ static double speed = 1.0, limit_s, offset_s;
 static int headless, nblocks = 64, check;
 
 static atomic_int stop, writer_done, resized;
-static unsigned long drops, written;            /* writer only */
+static unsigned long written;                   /* writer only */
+static atomic_ulong drops;                      /* written by the writer, shown by the reader */
 static unsigned long processed, gaps;           /* reader only */
 static double *proc_us, *lat_us;                /* reader only, one entry per buffer */
 static size_t stats_cap;
 static uint64_t t_start_ns, t_end_ns;
+
+/* One waterfall row and its status text, passed from the DSP thread to the display thread. */
+typedef struct {
+    float row[FFT_N];
+    float floor;
+    char status[DISP_STATUS_LINES][320];
+} frame_t;
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    frame_t frame;
+    int fresh; /* a frame is waiting to be drawn */
+    int quit;  /* the DSP thread has finished */
+} mbox = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER };
 
 static uint64_t now_ns(void)
 {
@@ -137,7 +158,8 @@ static int check_report(void)
     CHECK(chk.total > 0 && chk.wifi >= 0.8 * chk.total,
           "Wi-Fi-like interferer found in %d of %d windows (need 80%%)", chk.wifi, chk.total);
     if (speed == 0)
-        CHECK(drops == 0 && gaps == 0, "lossless mode: %lu drops, %lu sequence gaps (need 0)", drops, gaps);
+        CHECK(drops == 0 && gaps == 0, "lossless mode: %lu drops, %lu sequence gaps (need 0)",
+              (unsigned long)drops, gaps);
 #undef CHECK
     if (chk.close == 0 || chk.empty == 0)
         printf("  note: run at least one full scenario (-t 16 or more)\n");
@@ -160,7 +182,7 @@ static void *adc_thread(void *arg)
         while ((slot = acquire_write()) == NULL && speed == 0 && !stop)
             sched_yield(); /* benchmark mode: lossless, wait for the reader */
         if (!slot) {
-            drops++; /* overrun: the ADC cannot pause, this buffer is lost */
+            atomic_fetch_add_explicit(&drops, 1, memory_order_relaxed); /* overrun: the ADC cannot pause, this buffer is lost */
             continue;
         }
         rf_hdr_t h = { .seq = seq, .sample_index = (first + seq) * SAMPLES_PER_BUF };
@@ -207,18 +229,16 @@ static void record(double proc, double lat)
     lat_us[processed] = lat;
 }
 
-static void status_lines(const scenario_t *sc, double t_sim, double load, double lat_p99_ms,
-                         const char *last_event)
+static void status_lines(char l[DISP_STATUS_LINES][320], const scenario_t *sc, double t_sim,
+                         double load, double lat_p99_ms, const char *last_event)
 {
     const det_report_t *r = det_report();
-    char l[DISP_STATUS_LINES][320];
-    const char *lines[DISP_STATUS_LINES];
 
     snprintf(l[0], sizeof(l[0]), " t = %6.2f s   scenario (ground truth): %-22s  speed %.2gx",
              t_sim, sc->phase, speed);
     snprintf(l[1], sizeof(l[1]),
              " pipeline: %lu buffers, dropped %lu, DSP load %3.0f%%, latency p99 %.2f ms", processed,
-             drops, load * 100, lat_p99_ms);
+             atomic_load_explicit(&drops, memory_order_relaxed), load * 100, lat_p99_ms);
 
     snprintf(l[2], sizeof(l[2]), " detected:");
     if (r->fhss)
@@ -235,9 +255,66 @@ static void status_lines(const scenario_t *sc, double t_sim, double load, double
     snprintf(l[3], sizeof(l[3]), "%s", r->drone ? " \x1b[1;97;41m VERDICT: DRONE (control + video link) "
                                                : " \x1b[1;30;42m VERDICT: no drone ");
     snprintf(l[4], sizeof(l[4]), " last event: %s", last_event);
-    for (int i = 0; i < DISP_STATUS_LINES; i++)
-        lines[i] = l[i];
-    disp_status(lines, DISP_STATUS_LINES);
+}
+
+/* Hands a frame to the display thread without ever waiting. 1 if it was taken. */
+static int offer_frame(const frame_t *f)
+{
+    if (pthread_mutex_trylock(&mbox.lock) != 0)
+        return 0;
+    int taken = !mbox.fresh;
+    if (taken) {
+        mbox.frame = *f;
+        mbox.fresh = 1;
+        pthread_cond_signal(&mbox.ready);
+    }
+    pthread_mutex_unlock(&mbox.lock);
+    return taken;
+}
+
+static void *display_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np(pthread_self(), "display");
+    static frame_t f; /* static: keeps this thread's stack small */
+    int draw = 1;     /* off while the terminal is too small after a resize */
+
+    for (;;) {
+        pthread_mutex_lock(&mbox.lock);
+        while (!mbox.fresh && !mbox.quit) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000; /* wake up now and then to notice a resize */
+            if (ts.tv_nsec >= 1000000000) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000;
+            }
+            pthread_cond_timedwait(&mbox.ready, &mbox.lock, &ts);
+            if (resized)
+                break;
+        }
+        int have = mbox.fresh, quit = mbox.quit;
+        if (have)
+            f = mbox.frame;
+        mbox.fresh = 0;
+        pthread_mutex_unlock(&mbox.lock);
+
+        /* slow terminal I/O happens here, with no lock held */
+        if (resized) {
+            resized = 0;
+            disp_close();
+            draw = disp_init() == 0;
+        }
+        if (have && draw) {
+            const char *lines[DISP_STATUS_LINES];
+            for (int i = 0; i < DISP_STATUS_LINES; i++)
+                lines[i] = f.status[i];
+            disp_row(f.row, f.floor);
+            disp_status(lines, DISP_STATUS_LINES);
+        }
+        if (quit && !have)
+            return NULL;
+    }
 }
 
 static void *dsp_thread(void *arg)
@@ -245,12 +322,12 @@ static void *dsp_thread(void *arg)
     (void)arg;
     pthread_setname_np(pthread_self(), "dsp");
     float *blocks = malloc((size_t)nblocks * FFT_N * sizeof(*blocks));
-    float avg[FFT_N], row[FFT_N];
+    float avg[FFT_N];
+    static frame_t fr; /* the row being collected (static: 5 KB off the stack) */
     if (!blocks) {
         perror("malloc");
         exit(1);
     }
-    memset(row, 0, sizeof(row));
     char last_event[160] = "-", ev[160];
     uint64_t last_row_ns = 0, prev_seq = 0;
     float row_floor = 0;
@@ -258,7 +335,6 @@ static void *dsp_thread(void *arg)
     double busy_us = 0, slot_us = 0; /* for the DSP load over the last status period */
     double lat_recent[512];
     int lat_n = 0;
-    int draw = !headless; /* off while the terminal is too small after a resize */
 
     for (;;) {
         int done = atomic_load_explicit(&writer_done, memory_order_acquire);
@@ -311,33 +387,34 @@ static void *dsp_thread(void *arg)
 
         if (headless)
             continue;
-        if (resized) {
-            resized = 0;
-            disp_close();
-            draw = disp_init() == 0;
-        }
         /* one waterfall row per ~40 ms of wall time: max-hold over the buffers in between */
         for (int k = 0; k < FFT_N; k++)
-            if (avg[k] > row[k])
-                row[k] = avg[k];
+            if (avg[k] > fr.row[k])
+                fr.row[k] = avg[k];
         row_floor += floor;
         row_buffers++;
-        if (draw && t1 - last_row_ns >= 40000000ull) {
+        if (t1 - last_row_ns >= 40000000ull) {
             scenario_t sc;
             gen_scenario(h.sample_index, &sc);
             int n = lat_n < 512 ? lat_n : 512;
             double tmp[512];
             memcpy(tmp, lat_recent, (size_t)n * sizeof(*tmp));
-            disp_row(row, row_floor / row_buffers);
-            status_lines(&sc, t_sim, busy_us / slot_us, percentile(tmp, (size_t)n, 0.99) / 1e3,
-                         last_event);
-            memset(row, 0, sizeof(row));
-            row_floor = 0;
-            row_buffers = 0;
-            last_row_ns = t1;
+            fr.floor = row_floor / row_buffers;
+            status_lines(fr.status, &sc, t_sim, busy_us / slot_us,
+                         percentile(tmp, (size_t)n, 0.99) / 1e3, last_event);
+            if (offer_frame(&fr)) { /* else: display busy, keep collecting into this row */
+                memset(fr.row, 0, sizeof(fr.row));
+                row_floor = 0;
+                row_buffers = 0;
+                last_row_ns = t1;
+            }
         }
     }
     free(blocks);
+    pthread_mutex_lock(&mbox.lock);
+    mbox.quit = 1;
+    pthread_cond_signal(&mbox.ready);
+    pthread_mutex_unlock(&mbox.lock);
     return NULL;
 }
 
@@ -391,14 +468,17 @@ int main(int argc, char **argv)
                speed > 0 ? "paced" : "as fast as possible", nblocks,
                limit_s > 0 ? "" : ", Ctrl+C to stop");
 
-    pthread_t adc, dsp;
+    pthread_t adc, dsp, display;
     t_start_ns = now_ns();
-    if (pthread_create(&dsp, NULL, dsp_thread, NULL) || pthread_create(&adc, NULL, adc_thread, NULL)) {
+    if ((!headless && pthread_create(&display, NULL, display_thread, NULL)) ||
+        pthread_create(&dsp, NULL, dsp_thread, NULL) || pthread_create(&adc, NULL, adc_thread, NULL)) {
         fprintf(stderr, "pthread_create failed\n");
         return 1;
     }
     pthread_join(adc, NULL);
     pthread_join(dsp, NULL);
+    if (!headless)
+        pthread_join(display, NULL);
     t_end_ns = now_ns();
     if (!headless)
         disp_close();
@@ -418,7 +498,7 @@ int main(int argc, char **argv)
     }
     printf("\nsummary: %.2f s of signal in %.2f s (%.2fx real time)\n", sim, wall, sim / wall);
     printf("  buffers: written %lu, processed %lu, dropped by ADC %lu, sequence gaps %lu\n",
-           written, processed, drops, gaps);
+           written, processed, (unsigned long)drops, gaps);
     printf("  throughput: %.0f MB/s of I/Q\n", processed * (double)BUFF_SIZE / 1048576.0 / wall);
     printf("  DSP time per buffer: avg %.0f us, p99 %.0f us (budget %.0f us at real time)\n",
            proc_avg, percentile(proc_us, n, 0.99), BUF_SECONDS * 1e6);

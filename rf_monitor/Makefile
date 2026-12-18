@@ -33,8 +33,12 @@ test: rf_monitor
 bench: rf_monitor
 	./rf_monitor -q -s 0 -t 16
 
+# The second run draws the waterfall in a pseudo-terminal (script), so the display
+# thread is checked too; script -e passes on the exit status (66 on a reported race).
 tsan: rf_monitor_tsan
 	$(NO_ASLR) ./rf_monitor_tsan -q -s 0 -t 4
+	script -qec "stty rows 40 cols 120; $(NO_ASLR) ./rf_monitor_tsan -s 0.5 -t 2" /dev/null > tsan_display.log
+	@grep -a "ThreadSanitizer" tsan_display.log || echo "display thread: no ThreadSanitizer reports"
 
 clean:
-	rm -f rf_monitor rf_monitor_tsan
+	rm -f rf_monitor rf_monitor_tsan tsan_display.log

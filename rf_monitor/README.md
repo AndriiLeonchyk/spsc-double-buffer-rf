@@ -2,8 +2,9 @@
 
 A small, self-contained demo that puts the [double buffer](../shared_buffers) to work.
 A simulated receiver ("virtual ADC") streams 80 MHz of I/Q samples through the two 1 MB
-buffers to a DSP thread. The DSP thread computes spectra, finds drone-like radio signals and
-draws a live waterfall in the terminal. No hardware and no libraries are needed.
+buffers to a DSP thread. The DSP thread computes spectra and finds drone-like radio signals,
+and a display thread draws a live waterfall in the terminal. No hardware and no libraries
+are needed.
 
 ![Waterfall in slow motion: Wi-Fi bursts on the left, frequency hops of the control link as dots, continuous video link on the right](docs/waterfall_slow.png)
 
@@ -71,9 +72,10 @@ Options of `./rf_monitor` (`-h` prints them):
 ## How it works
 
 ```
- [adc thread]                 shared_buffers                 [dsp thread]
-  virtual ADC  ── zero-copy ──►  2 x 1 MB  ── zero-copy ──►  FFT → detection → waterfall
-  80 MS/s, 14-bit I/Q          (ping-pong)                    drops counted, not waited for
+ [adc thread]                 shared_buffers                 [dsp thread]            [display thread]
+  virtual ADC  ── zero-copy ──►  2 x 1 MB  ── zero-copy ──►  FFT → detection ── try-lock ──►  terminal
+  80 MS/s, 14-bit I/Q          (ping-pong)                    drops counted     one row         waterfall
+                                                              not waited for    per ~40 ms
 ```
 
 - **Stream format.** One buffer = 32-byte header (sequence number, sample index, timestamp)
@@ -83,8 +85,14 @@ Options of `./rf_monitor` (`-h` prints them):
   behaves. The `dsp` thread sees the gap through the sequence numbers.
 - **Zero-copy on both sides.** The `adc` thread generates samples straight into the slot
   (`acquire_write` / `commit_write`). The `dsp` thread computes spectra straight from the
-  slot (`acquire_read`), then releases it at once, before detection and drawing, to keep
-  the slot busy for as short a time as possible.
+  slot (`acquire_read`), then releases it at once, before detection, to keep the slot
+  busy for as short a time as possible.
+- **A slow terminal never slows the DSP.** Drawing happens in its own `display` thread. The
+  DSP thread offers each finished waterfall row with `pthread_mutex_trylock`. If the
+  display is still busy with the previous row, the DSP does not wait: it keeps adding the
+  next buffers to the same row (max-hold) and offers it again later. With a terminal
+  slowed down to 8 KB/s, drawing in the DSP thread lost 507 of 2 451 buffers in 8 s. With
+  the display thread it loses none.
 
 ### Simulated scene
 
@@ -165,7 +173,7 @@ Pipeline:
 |---|---|
 | Real time (`./rf_monitor -q -t 16`) | 4 901–4 902 of 4 902 buffers processed (0–1 dropped), DSP load ~45%, DSP time per buffer avg 1.2–1.5 ms, p99 ~3 ms against a 3.264 ms budget |
 | As fast as possible (`make bench`) | 2.6–2.7x real time, ~810 MB/s of I/Q, no drops |
-| ThreadSanitizer (`make tsan`) | no warnings |
+| ThreadSanitizer (`make tsan`) | no warnings, both headless and with the waterfall drawn in a pseudo-terminal |
 | AddressSanitizer + UBSan | no errors |
 
 Where the time goes per buffer (measured separately): signal generation ~0.45 ms,
