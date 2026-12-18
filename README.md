@@ -7,7 +7,7 @@ Two related projects in C for Linux, with no dependencies beyond `gcc`, `make` a
 | Folder | What it is |
 |---|---|
 | [`shared_buffers/`](shared_buffers) | **The test task:** a lock-free double buffer (two 1 MB buffers) for streaming data between a writer thread and a reader thread, with a throughput and latency test, unit tests and a zero-copy extension |
-| [`rf_monitor/`](rf_monitor) | **A demo application** of that buffer: a simulated 80 MHz radio receiver streams I/Q samples through it to a DSP thread that detects drone-like signals and draws a live waterfall in the terminal |
+| [`rf_monitor/`](rf_monitor) | **A demo application** of that buffer: a simulated 80 MHz radio receiver streams I/Q samples through it to a DSP thread that detects drone-like signals, and a display thread draws a live waterfall in the terminal |
 
 ![RF monitor waterfall](rf_monitor/docs/waterfall_slow.png)
 
@@ -57,11 +57,16 @@ make demo
   FIFO order, non-blocking calls that return 1 / 2 exactly as specified.
 - Zero-copy extension (`acquire_write` / `commit_write`, `acquire_read` / `release_read`):
   average latency for 1 MB packets drops from 153–180 µs to 66–72 µs.
-- Verified with unit tests, ThreadSanitizer, AddressSanitizer and UBSan; CI on GitHub
-  Actions runs all of them, plus the RF detector against ground truth, on every push.
+- Verified with unit tests, ThreadSanitizer, AddressSanitizer and UBSan. CI on GitHub
+  Actions runs all of them, plus the RF detector against ground truth, on every push, on
+  both x86-64 and ARM64. ARM reorders memory operations far more than x86, so that is
+  where a wrong acquire/release would show up.
 - The RF monitor runs an 80 MHz, 14-bit I/Q stream in real time on a laptop (DSP load ~45%),
   detects a frequency-hopping control link and a video link, and estimates the hop rate
   (456–578 hops/s measured against 500 true).
+- Real-time behaviour is measured, not assumed: drawing runs in its own thread so a slow
+  terminal never stalls the DSP, and `-r` pins the threads to cores and asks for
+  `SCHED_FIFO`. With `-r -k 32`, no buffers are lost even with every core busy.
 
 Details and measurements are in each project's README.
 

@@ -4,16 +4,21 @@ on:
   push:
   pull_request:
 
+# Every job runs on x86-64 and on ARM64. x86 keeps most memory operations in order by
+# itself, so a missing acquire/release can go unnoticed there; ARM reorders much more,
+# so the lock-free code is really exercised only on ARM.
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Build with warnings as errors
-        run: |
-          make -C shared_buffers CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -pthread"
-          make -C rf_monitor CFLAGS="-O3 -Wall -Wextra -Werror -std=gnu11 -pthread -I../shared_buffers"
+        run: make EXTRA_CFLAGS=-Werror
 
       - name: Unit tests of the buffer
         run: make -C shared_buffers test
@@ -25,7 +30,11 @@ jobs:
         run: make -C rf_monitor test
 
   sanitizers:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 

@@ -1,5 +1,5 @@
 CC     = gcc
-CFLAGS = -O2 -Wall -Wextra -std=gnu11 -pthread
+CFLAGS = -O2 -Wall -Wextra -std=gnu11 -pthread $(EXTRA_CFLAGS)
 # ThreadSanitizer build. setarch -R disables ASLR: newer kernels use more mmap
 # randomization bits than TSan supports and it fails with "unexpected memory mapping".
 TSAN_FLAGS = -O1 -g -Wall -Wextra -std=gnu11 -pthread -fsanitize=thread

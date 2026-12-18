@@ -1,5 +1,5 @@
 CC     = gcc
-CFLAGS = -O3 -Wall -Wextra -std=gnu11 -pthread -I../shared_buffers
+CFLAGS = -O3 -Wall -Wextra -std=gnu11 -pthread -I../shared_buffers $(EXTRA_CFLAGS)
 LDLIBS = -lm
 TSAN_FLAGS = -O1 -g -Wall -Wextra -std=gnu11 -pthread -I../shared_buffers -fsanitize=thread
 NO_ASLR    = setarch $$(uname -m) -R
