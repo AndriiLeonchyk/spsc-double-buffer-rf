@@ -48,8 +48,12 @@ jobs:
           SAN="-O1 -g -std=gnu11 -pthread -fsanitize=address,undefined -fno-sanitize-recover=all"
           gcc $SAN shared_buffers/shared_buffers.c shared_buffers/test_unit.c -o unit_asan
           gcc $SAN shared_buffers/shared_buffers.c shared_buffers/test_throughput.c -o tp_asan
-          gcc $SAN -Ishared_buffers rf_monitor/*.c shared_buffers/shared_buffers.c -o rf_asan -lm
+          RF_SRCS=$(ls rf_monitor/*.c | grep -v test_ring)
+          gcc $SAN -Ishared_buffers $RF_SRCS shared_buffers/shared_buffers.c -o rf_asan -lm
+          gcc $SAN rf_monitor/test_ring.c rf_monitor/ring_buffer.c -o ring_asan
           ./unit_asan
           ./tp_asan -n 256
           ./tp_asan -n 256 -z -g
+          ./ring_asan
           ./rf_asan -q -c -s 0 -t 16
+          ./rf_asan -q -c -s 0 -t 16 -n 2

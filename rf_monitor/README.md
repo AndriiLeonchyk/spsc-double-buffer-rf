@@ -1,8 +1,9 @@
 # RF monitor: drone signal detection on top of the double buffer
 
 A small, self-contained demo that puts the [double buffer](../shared_buffers) to work.
-A simulated receiver ("virtual ADC") streams 80 MHz of I/Q samples through the two 1 MB
-buffers to a DSP thread. The DSP thread computes spectra and finds drone-like radio signals,
+A simulated receiver ("virtual ADC") streams 80 MHz of I/Q samples through 1 MB buffers
+to a DSP thread: either the double buffer of the test task itself (`-n 2`) or a ring of
+N slots built on the same protocol (default, 4 slots). The DSP thread computes spectra and finds drone-like radio signals,
 and a display thread draws a live waterfall in the terminal. No hardware and no libraries
 are needed.
 
@@ -58,6 +59,7 @@ Options of `./rf_monitor` (`-h` prints them):
 | `-o SEC` | start the scenario at this second (`-o 8`: the drone is already close) |
 | `-q` | no waterfall: print detection events and a summary |
 | `-k N` | analyzed blocks per buffer, 1..127 (default 64) |
+| `-n N` | slots, 2..16 (default 4). `-n 2` runs on the test task's double buffer, more on the ring |
 | `-c` | check detections against the scenario's ground truth; exit status 1 on mismatch |
 | `-r` | real-time setup: pin `adc` and `dsp` to their own cores and ask for `SCHED_FIFO` (see below) |
 
@@ -176,6 +178,42 @@ Pipeline:
 | As fast as possible (`make bench`) | 2.6–2.7x real time, ~810 MB/s of I/Q, no drops |
 | ThreadSanitizer (`make tsan`) | no warnings, both headless and with the waterfall drawn in a pseudo-terminal |
 | AddressSanitizer + UBSan | no errors |
+
+### From the double buffer to a ring (`-n`)
+
+The monitor started on the test task's double buffer, and `-n 2` still runs on that very
+code (`../shared_buffers`). Measurements showed the weak spot of two slots: when the OS
+takes the DSP's core for a few milliseconds, the ADC finds both slots busy and loses data.
+So [`ring_buffer.c`](ring_buffer.c) generalizes the same protocol:
+
+- **N slots instead of 2.** Two counters that only grow, `head` (written by the ADC only)
+  and `tail` (written by the DSP only); slot `i` is at `i % N`. The same acquire/release
+  pairs as in the double buffer make sure the DSP never sees a half-written slot and the
+  ADC never overwrites a slot that is still being read.
+- **The reader sleeps on a futex.** The task's API is non-blocking, so with `-n 2` the
+  idle DSP polls with 100 µs sleeps. The ring lets it sleep in the kernel until the ADC
+  commits a slot, then wakes it at once: lower latency, and no CPU spent while idle.
+  A `waiting` flag with sequentially consistent accesses on both sides rules out a lost
+  wake-up (see the comment at the top of the file).
+- **Tests:** [`test_ring.c`](test_ring.c) checks empty / full, FIFO order and counter
+  wrap-around for every N, and passes 50 000 numbered slots between two threads. It also
+  runs under ThreadSanitizer. With the reader's `acquire` deliberately weakened to
+  `relaxed`, ThreadSanitizer reports 7 races, so the test does catch that mistake.
+
+Measured over 20 s in real time (6 127 buffers), one run each:
+
+| Conditions | `-n 2` (test task) | `-n 4` (ring) | `-n 8` (ring) |
+|---|---|---|---|
+| idle machine: latency ADC → detection, p99 | 3.15 ms | **2.65 ms** | |
+| bursts: 16 processes busy for 15 ms every 100 ms | 74 dropped | 4 dropped | **0 dropped** |
+| constant load: 3 busy processes | 141–247 dropped | 77–539 dropped | |
+
+- **Short stalls are what extra slots fix.** Under bursts, 4 slots cut the losses
+  roughly 20-fold and 8 slots removed them. The cost is that data can wait longer in
+  the queue, so the worst-case latency grows.
+- **More slots do not help a DSP that is too slow on average.** Under constant load the
+  DSP time per buffer comes close to the 3.264 ms budget, so a queue of any length
+  eventually fills up. That needs less work per buffer (`-k`), more cores, or `SCHED_FIFO` (below).
 
 ### Real-time setup (`-r`)
 

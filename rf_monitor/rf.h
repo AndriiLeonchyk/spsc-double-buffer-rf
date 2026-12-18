@@ -3,13 +3,14 @@
 
 /*
  * RF monitor demo: a simulated 80 MHz receiver ("virtual ADC") streams I/Q samples
- * through the double buffer from ../shared_buffers to a DSP thread that computes
- * spectra, detects drone-like signals and draws a waterfall in the terminal.
+ * through 1 MB slots (the test task's double buffer, or ring_buffer.h with N slots)
+ * to a DSP thread that computes spectra and detects drone-like
+ * signals, and a display thread draws a waterfall in the terminal.
  */
 #include <stddef.h>
 #include <stdint.h>
 
-#include "shared_buffers.h"
+#include "ring_buffer.h"
 
 /* ---- stream format ---- */
 #define SAMPLE_RATE     80e6                     /* complex samples per second (80 MHz band) */
@@ -31,7 +32,7 @@ typedef struct {
     uint64_t reserved;
 } rf_hdr_t;
 
-_Static_assert(sizeof(rf_hdr_t) + SAMPLES_PER_BUF * sizeof(iq16_t) <= BUFF_SIZE,
+_Static_assert(sizeof(rf_hdr_t) + SAMPLES_PER_BUF * sizeof(iq16_t) <= RB_SLOT_SIZE,
                "a packet must fit into one buffer");
 
 /* Bin index (0..FFT_N-1, DC in the middle) -> frequency offset in Hz. */

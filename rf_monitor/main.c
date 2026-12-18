@@ -1,12 +1,16 @@
 /*
- * RF monitor: two threads connected by the double buffer from ../shared_buffers.
+ * RF monitor: threads connected by 1 MB slots, in one of two ways (-n):
+ *   -n 2      the double buffer of the test task itself (../shared_buffers);
+ *   -n 3..16  a ring of N slots (ring_buffer.h): the same acquire/release protocol with
+ *             more slack for short stalls, and a reader that sleeps on a futex.
  *
  *   "adc" (writer)  produces one buffer of I/Q samples every 3.264 ms of simulated time,
  *                   straight into a free slot (zero-copy). Like a real ADC it cannot wait:
- *                   if both slots are still busy at its deadline, the buffer is dropped
+ *                   if every slot is still busy at its deadline, the buffer is dropped
  *                   and counted as an overrun.
- *   "dsp" (reader)  takes the ready slot in place (zero-copy), computes spectra, releases
- *                   the slot, then runs detection and prepares waterfall rows.
+ *   "dsp" (reader)  waits for a committed slot, takes it in place (zero-copy),
+ *                   computes spectra, releases the slot, then runs detection and prepares
+ *                   waterfall rows.
  *   "display"       draws those rows in the terminal. A terminal can be slow to take
  *                   output; in its own thread that slows only the picture, never the DSP.
  *                   The DSP thread hands rows over with a try-lock: if the display is
@@ -20,6 +24,7 @@
  *   -o SEC    start the 16 s scenario at this second (e.g. -o 8: the drone is already close)
  *   -q        no waterfall: print detection events and a summary (for logs and CI)
  *   -k N      analyzed blocks per buffer, 1..127 (default 64)
+ *   -n N      slots, 2..16 (default 4; 2 = the test task's double buffer)
  *   -c        check mode: compare detections with the scenario's ground truth and exit
  *             with status 1 if they disagree (used by make test and CI)
  *   -r        real-time setup: pin "adc" and "dsp" to two separate physical cores, keep
@@ -40,11 +45,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "shared_buffers.h"
+
 #include <sys/resource.h>
 #include <unistd.h>
 
 static double speed = 1.0, limit_s, offset_s;
-static int headless, nblocks = 64, check, rt;
+static int headless, nblocks = 64, check, rt, nslots = 4;
 
 static atomic_int stop, writer_done, resized;
 static unsigned long written;                   /* writer only */
@@ -68,6 +75,53 @@ static struct {
     int fresh; /* a frame is waiting to be drawn */
     int quit;  /* the DSP thread has finished */
 } mbox = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER };
+
+/* ---- the buffer between adc and dsp: the test task's double buffer or the ring ---- */
+
+_Static_assert(BUFF_SIZE == RB_SLOT_SIZE, "both buffers carry the same 1 MB packets");
+
+static int use_ring(void)
+{
+    return nslots > 2;
+}
+
+static void *buf_acquire_write(void)
+{
+    return use_ring() ? rb_acquire_write() : acquire_write();
+}
+
+static void buf_commit_write(void)
+{
+    if (use_ring())
+        rb_commit_write();
+    else
+        commit_write();
+}
+
+static const void *buf_acquire_read(void)
+{
+    return use_ring() ? rb_acquire_read() : acquire_read();
+}
+
+static void buf_release_read(void)
+{
+    if (use_ring())
+        rb_release_read();
+    else
+        release_read();
+}
+
+/* Reader idle: the ring sleeps on a futex until a commit; the double buffer of the test
+ * task has a non-blocking API only, so it polls with short sleeps, as the task intends. */
+static void buf_wait_readable(void)
+{
+    if (use_ring()) {
+        rb_wait_readable(50000000L); /* the timeout only bounds a missed final wake-up */
+    } else {
+        struct timespec ts = { 0, 100000 };
+        nanosleep(&ts, NULL);
+    }
+}
 
 /* ---- -r: CPU pinning and priorities ---- */
 
@@ -242,20 +296,23 @@ static void *adc_thread(void *arg)
             sleep_until(t_start_ns + (uint64_t)((seq + 1) * BUF_SECONDS / speed * 1e9));
 
         unsigned char *slot;
-        while ((slot = acquire_write()) == NULL && speed == 0 && !stop)
+        while ((slot = buf_acquire_write()) == NULL && speed == 0 && !stop)
             sched_yield(); /* benchmark mode: lossless, wait for the reader */
         if (!slot) {
-            atomic_fetch_add_explicit(&drops, 1, memory_order_relaxed); /* overrun: the ADC cannot pause, this buffer is lost */
+            /* overrun: the ADC cannot pause, this buffer is lost */
+            atomic_fetch_add_explicit(&drops, 1, memory_order_relaxed);
             continue;
         }
         rf_hdr_t h = { .seq = seq, .sample_index = (first + seq) * SAMPLES_PER_BUF };
         gen_fill((iq16_t *)(slot + sizeof(h)), h.sample_index);
         h.t_write_ns = now_ns();
         memcpy(slot, &h, sizeof(h));
-        commit_write();
+        buf_commit_write();
         written++;
     }
     atomic_store_explicit(&writer_done, 1, memory_order_release);
+    if (use_ring())
+        rb_wake_reader(); /* the reader may be asleep waiting for a slot that will not come */
     return NULL;
 }
 
@@ -403,23 +460,18 @@ static void *dsp_thread(void *arg)
 
     for (;;) {
         int done = atomic_load_explicit(&writer_done, memory_order_acquire);
-        const unsigned char *slot = acquire_read();
+        const unsigned char *slot = buf_acquire_read();
         if (!slot) {
             if (done)
                 break;
-            if (speed > 0) {
-                struct timespec ts = { 0, 100000 }; /* idle: do not burn a core */
-                nanosleep(&ts, NULL);
-            } else {
-                sched_yield();
-            }
+            buf_wait_readable();
             continue;
         }
         uint64_t t0 = now_ns();
         rf_hdr_t h;
         memcpy(&h, slot, sizeof(h));
         dsp_block_spectra((const iq16_t *)(slot + sizeof(h)), nblocks, blocks);
-        release_read(); /* samples are no longer needed: free the slot for the ADC early */
+        buf_release_read(); /* samples are no longer needed: free the slot for the ADC early */
 
         if (processed && h.seq != prev_seq + 1)
             gaps++;
@@ -486,35 +538,41 @@ static void *dsp_thread(void *arg)
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt(argc, argv, "s:t:o:qk:crh")) != -1) {
+    while ((opt = getopt(argc, argv, "s:t:o:qk:n:crh")) != -1) {
         switch (opt) {
         case 's': speed = atof(optarg); break;
         case 't': limit_s = atof(optarg); break;
         case 'o': offset_s = atof(optarg); break;
         case 'q': headless = 1; break;
         case 'k': nblocks = atoi(optarg); break;
+        case 'n': nslots = atoi(optarg); break;
         case 'c': check = 1; break;
         case 'r': rt = 1; break;
         default:
             fprintf(opt == 'h' ? stdout : stderr,
-                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks] [-c] [-r]\n"
+                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks] [-n slots] [-c] [-r]\n"
                     "  -s  1 = real time (default), 0.1 = slow motion, 0 = as fast as possible\n"
                     "  -t  stop after this much simulated signal (default: until Ctrl+C)\n"
                     "  -o  start the 16 s scenario at this second (-o 8: drone already close)\n"
                     "  -q  no waterfall, print events and a summary\n"
                     "  -k  analyzed blocks per 3.3 ms buffer, 1..%d (default 64)\n"
+                    "  -n  slots, 2..%d (default 4); 2 = the test task's double buffer, more = a ring\n"
                     "  -c  check detections against the scenario's ground truth, exit 1 on mismatch\n"
                     "  -r  pin adc and dsp to their own cores, ask for SCHED_FIFO (needs permission)\n",
-                    argv[0], DSP_MAX_BLOCKS);
+                    argv[0], DSP_MAX_BLOCKS, RB_MAX_SLOTS);
             return opt == 'h' ? 0 : 2;
         }
     }
-    if (speed < 0 || offset_s < 0 || nblocks < 1 || nblocks > DSP_MAX_BLOCKS) {
+    if (speed < 0 || offset_s < 0 || nblocks < 1 || nblocks > DSP_MAX_BLOCKS ||
+        nslots < 2 || nslots > RB_MAX_SLOTS) {
         fprintf(stderr, "bad option value, see -h\n");
         return 2;
     }
 
-    init_buffs();
+    if (use_ring() ? rb_init(nslots) != 0 : (init_buffs(), 0)) {
+        fprintf(stderr, "init failed (out of memory)\n");
+        return 1;
+    }
     if (gen_init(0x5EED) || dsp_init()) {
         fprintf(stderr, "init failed (out of memory)\n");
         return 1;
@@ -568,7 +626,12 @@ int main(int argc, char **argv)
     printf("\nsummary: %.2f s of signal in %.2f s (%.2fx real time)\n", sim, wall, sim / wall);
     printf("  buffers: written %lu, processed %lu, dropped by ADC %lu, sequence gaps %lu\n",
            written, processed, (unsigned long)drops, gaps);
-    printf("  throughput: %.0f MB/s of I/Q\n", processed * (double)BUFF_SIZE / 1048576.0 / wall);
+    if (use_ring())
+        printf("  buffer: ring of %d slots of 1 MB, at most %d in use at once\n", nslots,
+               rb_max_fill());
+    else
+        printf("  buffer: the test task's double buffer (2 x 1 MB)\n");
+    printf("  throughput: %.0f MB/s of I/Q\n", processed * (double)RB_SLOT_SIZE / 1048576.0 / wall);
     printf("  DSP time per buffer: avg %.0f us, p99 %.0f us (budget %.0f us at real time)\n",
            proc_avg, percentile(proc_us, n, 0.99), BUF_SECONDS * 1e6);
     printf("  latency ADC -> detection: avg %.0f us, p99 %.0f us\n", lat_avg,
@@ -592,5 +655,7 @@ int main(int argc, char **argv)
     free(proc_us);
     free(lat_us);
     dsp_free();
+    if (use_ring())
+        rb_free();
     return ok ? 0 : 1;
 }
