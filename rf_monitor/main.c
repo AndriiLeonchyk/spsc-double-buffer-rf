@@ -15,13 +15,17 @@
  *   -o SEC    start the 16 s scenario at this second (e.g. -o 8: the drone is already close)
  *   -q        no waterfall: print detection events and a summary (for logs and CI)
  *   -k N      analyzed blocks per buffer, 1..127 (default 64)
+ *   -c        check mode: compare detections with the scenario's ground truth and exit
+ *             with status 1 if they disagree (used by make test and CI)
  */
 #define _GNU_SOURCE /* pthread_setname_np */
 #include "rf.h"
 
 #include <pthread.h>
 #include <sched.h>
+#include <math.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,9 +34,9 @@
 #include <unistd.h>
 
 static double speed = 1.0, limit_s, offset_s;
-static int headless, nblocks = 64;
+static int headless, nblocks = 64, check;
 
-static atomic_int stop, writer_done;
+static atomic_int stop, writer_done, resized;
 static unsigned long drops, written;            /* writer only */
 static unsigned long processed, gaps;           /* reader only */
 static double *proc_us, *lat_us;                /* reader only, one entry per buffer */
@@ -55,8 +59,90 @@ static void sleep_until(uint64_t t)
 
 static void on_signal(int sig)
 {
-    (void)sig;
-    stop = 1;
+    if (sig == SIGWINCH)
+        resized = 1; /* the terminal changed size: redraw the layout */
+    else
+        stop = 1;
+}
+
+/* Appends to a fixed-size buffer and never writes past its end, even if the text is cut. */
+static void append(char *buf, size_t size, const char *fmt, ...)
+{
+    size_t len = strlen(buf);
+    if (len + 1 >= size)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + len, size - len, fmt, ap);
+    va_end(ap);
+}
+
+/* ---- check mode: detections against the scenario's ground truth ---- */
+
+static struct {
+    int close, close_drone;     /* windows with the drone close; ... with the verdict "drone" */
+    int empty, empty_drone;     /* windows with no drone at all; ... with a false verdict */
+    int total, wifi;            /* all windows; ... with the Wi-Fi-like interferer found */
+    double hop_sum;
+    int hop_n;
+    double last_t;
+} chk = { .last_t = -1 };
+
+static void check_window(const det_report_t *r)
+{
+    if (r->t == chk.last_t || r->t < 0.3)
+        return; /* same window as before, or the short first window */
+    chk.last_t = r->t;
+    double ts = fmod(r->t, SCENARIO_SECONDS); /* end of the 0.25 s window */
+    scenario_t sc;
+    gen_scenario((uint64_t)((r->t - 0.125) * SAMPLE_RATE), &sc);
+
+    chk.total++;
+    for (int i = 0; i < r->nbands; i++)
+        if (!r->band[i].continuous) {
+            chk.wifi++;
+            break;
+        }
+    if (sc.drone_on && sc.video_on && sc.approach >= 0.6) {
+        chk.close++;
+        chk.close_drone += r->drone;
+        if (r->fhss) {
+            chk.hop_sum += r->hop_rate;
+            chk.hop_n++;
+        }
+    } else if ((ts >= 14.5 || ts < 2.0) && !sc.drone_on) { /* whole window without the drone */
+        chk.empty++;
+        chk.empty_drone += r->drone;
+    }
+}
+
+static int check_report(void)
+{
+    int ok = 1;
+    double hop = chk.hop_n ? chk.hop_sum / chk.hop_n : 0;
+#define CHECK(cond, ...)                                     \
+    do {                                                     \
+        int pass_ = (cond);                                  \
+        ok &= pass_;                                         \
+        printf("  [%s] ", pass_ ? "PASS" : "FAIL");          \
+        printf(__VA_ARGS__);                                 \
+        printf("\n");                                        \
+    } while (0)
+    printf("\ncheck against ground truth (%d windows of 0.25 s):\n", chk.total);
+    CHECK(chk.close > 0 && chk.close_drone >= 0.9 * chk.close,
+          "drone close: verdict DRONE in %d of %d windows (need 90%%)", chk.close_drone, chk.close);
+    CHECK(chk.empty > 0 && chk.empty_drone <= 0.05 * chk.empty,
+          "no drone: false DRONE verdict in %d of %d windows (allow 5%%)", chk.empty_drone, chk.empty);
+    CHECK(hop >= 400 && hop <= 600, "hop rate while close: %.0f hops/s (true 500, allow 400..600)", hop);
+    CHECK(chk.total > 0 && chk.wifi >= 0.8 * chk.total,
+          "Wi-Fi-like interferer found in %d of %d windows (need 80%%)", chk.wifi, chk.total);
+    if (speed == 0)
+        CHECK(drops == 0 && gaps == 0, "lossless mode: %lu drops, %lu sequence gaps (need 0)", drops, gaps);
+#undef CHECK
+    if (chk.close == 0 || chk.empty == 0)
+        printf("  note: run at least one full scenario (-t 16 or more)\n");
+    printf("CHECK: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 static void *adc_thread(void *arg)
@@ -134,18 +220,17 @@ static void status_lines(const scenario_t *sc, double t_sim, double load, double
              " pipeline: %lu buffers, dropped %lu, DSP load %3.0f%%, latency p99 %.2f ms", processed,
              drops, load * 100, lat_p99_ms);
 
-    int n = snprintf(l[2], sizeof(l[2]), " detected:");
+    snprintf(l[2], sizeof(l[2]), " detected:");
     if (r->fhss)
-        n += snprintf(l[2] + n, sizeof(l[2]) - n, " FHSS %.0f hops/s, SNR %.0f dB |", r->hop_rate,
-                      r->narrow_snr_db);
+        append(l[2], sizeof(l[2]), " FHSS %.0f hops/s, SNR %.0f dB |", r->hop_rate, r->narrow_snr_db);
     if (r->carrier)
-        n += snprintf(l[2] + n, sizeof(l[2]) - n, " fixed carrier |");
-    for (int i = 0; i < r->nbands && n < (int)sizeof(l[2]) - 80; i++)
-        n += snprintf(l[2] + n, sizeof(l[2]) - n, " %s %.0f MHz @ %+.0f MHz |",
-                      r->band[i].continuous ? "video-like" : "Wi-Fi-like",
-                      r->band[i].width_hz / 1e6, r->band[i].center_hz / 1e6);
+        append(l[2], sizeof(l[2]), " fixed carrier |");
+    for (int i = 0; i < r->nbands; i++)
+        append(l[2], sizeof(l[2]), " %s %.0f MHz @ %+.0f MHz |",
+               r->band[i].continuous ? "video-like" : "Wi-Fi-like", r->band[i].width_hz / 1e6,
+               r->band[i].center_hz / 1e6);
     if (!r->fhss && !r->carrier && !r->nbands)
-        snprintf(l[2] + n, sizeof(l[2]) - n, " nothing above the noise floor");
+        append(l[2], sizeof(l[2]), " nothing above the noise floor");
 
     snprintf(l[3], sizeof(l[3]), "%s", r->drone ? " \x1b[1;97;41m VERDICT: DRONE (control + video link) "
                                                : " \x1b[1;30;42m VERDICT: no drone ");
@@ -173,6 +258,7 @@ static void *dsp_thread(void *arg)
     double busy_us = 0, slot_us = 0; /* for the DSP load over the last status period */
     double lat_recent[512];
     int lat_n = 0;
+    int draw = !headless; /* off while the terminal is too small after a resize */
 
     for (;;) {
         int done = atomic_load_explicit(&writer_done, memory_order_acquire);
@@ -207,6 +293,8 @@ static void *dsp_thread(void *arg)
         double t_sim = (double)(h.sample_index + SAMPLES_PER_BUF) / SAMPLE_RATE;
         det_buffer(blocks, nblocks, floor, t_sim);
 
+        if (check)
+            check_window(det_report());
         while (det_poll_event(ev, sizeof(ev))) {
             if (headless)
                 printf("%s\n", ev);
@@ -223,13 +311,18 @@ static void *dsp_thread(void *arg)
 
         if (headless)
             continue;
+        if (resized) {
+            resized = 0;
+            disp_close();
+            draw = disp_init() == 0;
+        }
         /* one waterfall row per ~40 ms of wall time: max-hold over the buffers in between */
         for (int k = 0; k < FFT_N; k++)
             if (avg[k] > row[k])
                 row[k] = avg[k];
         row_floor += floor;
         row_buffers++;
-        if (t1 - last_row_ns >= 40000000ull) {
+        if (draw && t1 - last_row_ns >= 40000000ull) {
             scenario_t sc;
             gen_scenario(h.sample_index, &sc);
             int n = lat_n < 512 ? lat_n : 512;
@@ -251,21 +344,23 @@ static void *dsp_thread(void *arg)
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt(argc, argv, "s:t:o:qk:h")) != -1) {
+    while ((opt = getopt(argc, argv, "s:t:o:qk:ch")) != -1) {
         switch (opt) {
         case 's': speed = atof(optarg); break;
         case 't': limit_s = atof(optarg); break;
         case 'o': offset_s = atof(optarg); break;
         case 'q': headless = 1; break;
         case 'k': nblocks = atoi(optarg); break;
+        case 'c': check = 1; break;
         default:
             fprintf(opt == 'h' ? stdout : stderr,
-                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks]\n"
+                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks] [-c]\n"
                     "  -s  1 = real time (default), 0.1 = slow motion, 0 = as fast as possible\n"
                     "  -t  stop after this much simulated signal (default: until Ctrl+C)\n"
                     "  -o  start the 16 s scenario at this second (-o 8: drone already close)\n"
                     "  -q  no waterfall, print events and a summary\n"
-                    "  -k  analyzed blocks per 3.3 ms buffer, 1..%d (default 64)\n",
+                    "  -k  analyzed blocks per 3.3 ms buffer, 1..%d (default 64)\n"
+                    "  -c  check detections against the scenario's ground truth, exit 1 on mismatch\n",
                     argv[0], DSP_MAX_BLOCKS);
             return opt == 'h' ? 0 : 2;
         }
@@ -281,8 +376,11 @@ int main(int argc, char **argv)
         return 1;
     }
     det_init();
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGWINCH, &sa, NULL);
 
     if (!headless && disp_init() != 0) {
         fprintf(stderr, "terminal too small or not a terminal; running with -q\n");
@@ -327,8 +425,9 @@ int main(int argc, char **argv)
     printf("  latency ADC -> detection: avg %.0f us, p99 %.0f us\n", lat_avg,
            percentile(lat_us, n, 0.99));
 
+    int ok = check ? check_report() : 1;
     free(proc_us);
     free(lat_us);
     dsp_free();
-    return 0;
+    return ok ? 0 : 1;
 }

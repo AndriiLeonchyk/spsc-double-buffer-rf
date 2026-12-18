@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with warnings as errors
+        run: |
+          make -C shared_buffers CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -pthread"
+          make -C rf_monitor CFLAGS="-O3 -Wall -Wextra -Werror -std=gnu11 -pthread -I../shared_buffers"
+
+      - name: Unit tests of the buffer
+        run: make -C shared_buffers test
+
+      - name: Throughput scenarios of the buffer
+        run: make -C shared_buffers run
+
+      - name: RF monitor against the scenario's ground truth
+        run: make -C rf_monitor test
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ThreadSanitizer
+        run: |
+          make -C shared_buffers tsan
+          make -C rf_monitor tsan
+
+      - name: AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          SAN="-O1 -g -std=gnu11 -pthread -fsanitize=address,undefined -fno-sanitize-recover=all"
+          gcc $SAN shared_buffers/shared_buffers.c shared_buffers/test_unit.c -o unit_asan
+          gcc $SAN shared_buffers/shared_buffers.c shared_buffers/test_throughput.c -o tp_asan
+          gcc $SAN -Ishared_buffers rf_monitor/*.c shared_buffers/shared_buffers.c -o rf_asan -lm
+          ./unit_asan
+          ./tp_asan -n 256
+          ./tp_asan -n 256 -z -g
+          ./rf_asan -q -c -s 0 -t 16

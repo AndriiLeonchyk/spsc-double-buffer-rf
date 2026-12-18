@@ -29,10 +29,17 @@ Slow motion (10x slower, starting when the drone approaches), where individual h
 make slow
 ```
 
-One full 16 s scenario in real time, printing only detection events and a summary:
+Two full scenarios as fast as possible, checked against the scenario's ground truth
+(the command fails if the detector gets it wrong):
 
 ```bash
 make test
+```
+
+One full 16 s scenario in real time, printing only detection events and a summary:
+
+```bash
+./rf_monitor -q -t 16
 ```
 
 How fast the pipeline can go without real-time pacing:
@@ -50,6 +57,7 @@ Options of `./rf_monitor` (`-h` prints them):
 | `-o SEC` | start the scenario at this second (`-o 8`: the drone is already close) |
 | `-q` | no waterfall: print detection events and a summary |
 | `-k N` | analyzed blocks per buffer, 1..127 (default 64) |
+| `-c` | check detections against the scenario's ground truth; exit status 1 on mismatch |
 
 ## What is on the screen
 
@@ -119,7 +127,7 @@ Per 0.25 s window:
 
 Laptop, 4 cores / 8 threads, x86_64, Linux 6.8, gcc 11.4, `-O3`, 64 blocks per buffer.
 
-Detection events over one scenario (`make test`):
+Detection events over one scenario (`./rf_monitor -q -t 16`):
 
 ```
 t=  0.50 s  + bursty wideband 18.2 MHz @ -25.0 MHz (Wi-Fi-like)
@@ -134,13 +142,28 @@ t= 13.82 s  - FHSS control link lost
 - The video link is found 0.5 s after it starts (two 0.25 s windows of debounce).
 - The control link is found at 4.5 s, when it reaches about 10 dB above the noise:
   earlier the drone is too far. The loss is reported 0.3–0.6 s after the signals stop.
-- Measured hop rate: 456–578 hops/s, against the true 500.
+- Measured hop rate: 456–578 hops/s per window, against the true 500.
+
+Check against the ground truth (`make test`, two scenarios):
+
+```
+check against ground truth (126 windows of 0.25 s):
+  [PASS] drone close: verdict DRONE in 48 of 48 windows (need 90%)
+  [PASS] no drone: false DRONE verdict in 0 of 26 windows (allow 5%)
+  [PASS] hop rate while close: 494 hops/s (true 500, allow 400..600)
+  [PASS] Wi-Fi-like interferer found in 126 of 126 windows (need 80%)
+  [PASS] lossless mode: 0 drops, 0 sequence gaps (need 0)
+CHECK: PASS
+```
+
+The check does fail when it should: a short run without the drone, or a detector with a
+deliberately broken threshold, both end with `CHECK: FAIL` and exit status 1.
 
 Pipeline:
 
 | Mode | Result |
 |---|---|
-| Real time (`make test`) | 4 901–4 902 of 4 902 buffers processed (0–1 dropped), DSP load ~45%, DSP time per buffer avg 1.2–1.5 ms, p99 ~3 ms against a 3.264 ms budget |
+| Real time (`./rf_monitor -q -t 16`) | 4 901–4 902 of 4 902 buffers processed (0–1 dropped), DSP load ~45%, DSP time per buffer avg 1.2–1.5 ms, p99 ~3 ms against a 3.264 ms budget |
 | As fast as possible (`make bench`) | 2.6–2.7x real time, ~810 MB/s of I/Q, no drops |
 | ThreadSanitizer (`make tsan`) | no warnings |
 | AddressSanitizer + UBSan | no errors |

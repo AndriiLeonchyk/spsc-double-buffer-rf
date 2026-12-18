@@ -25,9 +25,9 @@ run: rf_monitor
 slow: rf_monitor
 	./rf_monitor -s 0.1 -o 7
 
-# One full 16 s scenario in real time, events only.
+# Two full scenarios as fast as possible, checked against the ground truth (fails on mismatch).
 test: rf_monitor
-	./rf_monitor -q -t 16
+	./rf_monitor -q -c -s 0 -t 32
 
 # How many times faster than real time the pipeline can go.
 bench: rf_monitor

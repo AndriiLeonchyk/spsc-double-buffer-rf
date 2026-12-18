@@ -1,5 +1,7 @@
 # Streaming double buffer in C, and an RF monitor built on it
 
+[![CI](https://github.com/AndriiLeonchyk/spsc-double-buffer-rf/actions/workflows/ci.yml/badge.svg)](https://github.com/AndriiLeonchyk/spsc-double-buffer-rf/actions/workflows/ci.yml)
+
 Two related projects in C for Linux, with no dependencies beyond `gcc`, `make` and `pthread`.
 
 | Folder | What it is |
@@ -42,7 +44,7 @@ make demo
 | Target | What it does |
 |---|---|
 | `make` | builds both projects |
-| `make test` | unit tests of the buffer, then one 16 s RF scenario (events only) |
+| `make test` | unit tests of the buffer, then the RF monitor checked against the scenario's ground truth |
 | `make run` | throughput scenarios of the buffer |
 | `make tsan` | both projects under ThreadSanitizer |
 | `make monitor` | live RF waterfall in real time |
@@ -55,9 +57,14 @@ make demo
   FIFO order, non-blocking calls that return 1 / 2 exactly as specified.
 - Zero-copy extension (`acquire_write` / `commit_write`, `acquire_read` / `release_read`):
   average latency for 1 MB packets drops from 153–180 µs to 66–72 µs.
-- Verified with unit tests, ThreadSanitizer, AddressSanitizer and UBSan.
+- Verified with unit tests, ThreadSanitizer, AddressSanitizer and UBSan; CI on GitHub
+  Actions runs all of them, plus the RF detector against ground truth, on every push.
 - The RF monitor runs an 80 MHz, 14-bit I/Q stream in real time on a laptop (DSP load ~45%),
   detects a frequency-hopping control link and a video link, and estimates the hop rate
   (456–578 hops/s measured against 500 true).
 
 Details and measurements are in each project's README.
+
+## License
+
+[MIT](LICENSE)
