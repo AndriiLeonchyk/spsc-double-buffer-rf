@@ -292,6 +292,13 @@ tones, padded tables and integer clipping brought it down to 0.45 ms.
 
 ## Limits and next steps
 
+- **Tried and rejected: huge pages for the ring.** With `madvise(MADV_HUGEPAGE)` the
+  kernel did back the 4 MB ring with 2 MB pages, but over 5 alternating runs of
+  `-s 0 -t 32 -j 1` the median speed was 2.36x against 2.31x real time, and the median DSP
+  time per buffer 1.38 ms against 1.41 ms: about 2%, within the spread between runs. The
+  DSP reads only ~0.5 MB of each buffer, and the 4 KB pages that covers already fit in
+  the TLB, so there is little to gain. Not kept.
+
 - **Tried and rejected: CFAR for the control link.** A greatest-of CA-CFAR (each bin
   against the mean of 16 bins on each side, 6 guard bins) was compared with the global
   threshold over 64 s of the scenario. It found nothing more: the control link was seen in
