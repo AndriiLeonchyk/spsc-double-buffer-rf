@@ -59,6 +59,7 @@ Options of `./rf_monitor` (`-h` prints them):
 | `-q` | no waterfall: print detection events and a summary |
 | `-k N` | analyzed blocks per buffer, 1..127 (default 64) |
 | `-c` | check detections against the scenario's ground truth; exit status 1 on mismatch |
+| `-r` | real-time setup: pin `adc` and `dsp` to their own cores and ask for `SCHED_FIFO` (see below) |
 
 ## What is on the screen
 
@@ -175,6 +176,38 @@ Pipeline:
 | As fast as possible (`make bench`) | 2.6–2.7x real time, ~810 MB/s of I/Q, no drops |
 | ThreadSanitizer (`make tsan`) | no warnings, both headless and with the waterfall drawn in a pseudo-terminal |
 | AddressSanitizer + UBSan | no errors |
+
+### Real-time setup (`-r`)
+
+With `-r`, the `adc` and `dsp` threads are pinned to two separate physical cores (CPU 2
+and 3 on a 4-core / 8-thread laptop). The `display` thread is kept off those cores and their
+hyperthread siblings and runs at a lower priority (nice 10). The `adc` and `dsp` threads
+also ask for `SCHED_FIFO` (priorities 60 and 50), so that ordinary programs can no longer
+push them off the CPU. Linux grants that only with permission. Without it, the run goes on
+with pinning only, and the summary says so.
+
+Measured over 20 s in real time, without `SCHED_FIFO` (it was not permitted):
+
+| CPU load from other programs | Without `-r` | With `-r` |
+|---|---|---|
+| none | 0 dropped, DSP p99 3.0 ms | 0 dropped, **DSP p99 2.1 ms** |
+| 3 busy processes | 436–468 dropped, p99 ~4.0 ms | 275–940 dropped, p99 3.8–9.0 ms |
+| 8 busy processes (all cores) | 3 355 dropped | 3 540 dropped |
+
+On an idle machine pinning makes the DSP time steadier: the slowest 1% of buffers
+take a third less time. Under load, pinning alone does not help. Other programs share the
+pinned cores at the same priority, the laptop lowers its clock when many cores are busy,
+and a busy hyperthread sibling slows the pinned core. The DSP time then grows even on
+average. Under load, only `SCHED_FIFO` can keep the deadline, or a core reserved for the
+program (`isolcpus`). A real sensor uses both.
+
+To allow `SCHED_FIFO` for this binary only (the tool asks for your password):
+
+```bash
+sudo setcap cap_sys_nice+ep ./rf_monitor
+```
+
+`make` rebuilds the binary and drops this permission, so run it again after each build.
 
 Where the time goes per buffer (measured separately): signal generation ~0.45 ms,
 128 FFTs of 1024 points ~1.0 ms, averaging + median + detection ~0.1 ms.

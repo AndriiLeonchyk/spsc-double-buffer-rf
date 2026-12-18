@@ -22,8 +22,12 @@
  *   -k N      analyzed blocks per buffer, 1..127 (default 64)
  *   -c        check mode: compare detections with the scenario's ground truth and exit
  *             with status 1 if they disagree (used by make test and CI)
+ *   -r        real-time setup: pin "adc" and "dsp" to two separate physical cores, keep
+ *             "display" off them at a lower priority, and ask for SCHED_FIFO for "adc" and
+ *             "dsp" when pacing in real time. SCHED_FIFO needs permission (root,
+ *             CAP_SYS_NICE or an rtprio limit); without it the run goes on without it.
  */
-#define _GNU_SOURCE /* pthread_setname_np */
+#define _GNU_SOURCE /* pthread_setname_np, CPU_SET, gettid */
 #include "rf.h"
 
 #include <pthread.h>
@@ -36,10 +40,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static double speed = 1.0, limit_s, offset_s;
-static int headless, nblocks = 64, check;
+static int headless, nblocks = 64, check, rt;
 
 static atomic_int stop, writer_done, resized;
 static unsigned long written;                   /* writer only */
@@ -63,6 +68,63 @@ static struct {
     int fresh; /* a frame is waiting to be drawn */
     int quit;  /* the DSP thread has finished */
 } mbox = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER };
+
+/* ---- -r: CPU pinning and priorities ---- */
+
+enum { ROLE_ADC, ROLE_DSP, ROLE_DISPLAY };
+static int cpu_of[2] = { -1, -1 };  /* cores for adc and dsp, -1 = not pinned */
+static atomic_int fifo_granted[2];  /* SCHED_FIFO obtained by adc / dsp */
+static atomic_int fifo_errno;               /* why SCHED_FIFO was denied */
+
+/*
+ * Chooses two physical cores for adc and dsp. Intel and AMD on Linux usually number the
+ * hyperthread siblings i and i + N/2 (check: /sys/devices/system/cpu/cpu0/topology/
+ * thread_siblings_list), so the last two cores of the first half are separate physical
+ * cores, and their siblings are kept free of our other threads.
+ */
+static void choose_cpus(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 4)
+        return; /* too few cores to set two aside */
+    long half = n / 2;
+    cpu_of[ROLE_ADC] = (int)(half - 2);
+    cpu_of[ROLE_DSP] = (int)(half - 1);
+}
+
+static void setup_thread(int role)
+{
+    if (!rt)
+        return;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (role == ROLE_DISPLAY) {
+        /* everything except the two reserved cores and their hyperthread siblings */
+        for (int c = 0; c < n && c < CPU_SETSIZE; c++)
+            CPU_SET(c, &set);
+        for (int r = 0; r < 2; r++)
+            if (cpu_of[r] >= 0) {
+                CPU_CLR(cpu_of[r], &set);
+                CPU_CLR(cpu_of[r] + (int)(n / 2), &set);
+            }
+        setpriority(PRIO_PROCESS, (id_t)gettid(), 10); /* lower priority needs no permission */
+    } else if (cpu_of[role] >= 0) {
+        CPU_SET(cpu_of[role], &set);
+    }
+    if (CPU_COUNT(&set))
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+
+    if (role != ROLE_DISPLAY && speed > 0) { /* never SCHED_FIFO for a busy-waiting -s 0 */
+        /* adc above dsp: it is short and must meet its 3.264 ms deadlines */
+        struct sched_param sp = { .sched_priority = role == ROLE_ADC ? 60 : 50 };
+        int err = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+        if (err)
+            atomic_store(&fifo_errno, err);
+        else
+            fifo_granted[role] = 1;
+    }
+}
 
 static uint64_t now_ns(void)
 {
@@ -171,6 +233,7 @@ static void *adc_thread(void *arg)
 {
     (void)arg;
     pthread_setname_np(pthread_self(), "adc");
+    setup_thread(ROLE_ADC);
     uint64_t limit = limit_s > 0 ? (uint64_t)(limit_s / BUF_SECONDS + 0.5) : UINT64_MAX;
     uint64_t first = (uint64_t)(offset_s / BUF_SECONDS + 0.5); /* scenario start offset */
 
@@ -276,6 +339,7 @@ static void *display_thread(void *arg)
 {
     (void)arg;
     pthread_setname_np(pthread_self(), "display");
+    setup_thread(ROLE_DISPLAY);
     static frame_t f; /* static: keeps this thread's stack small */
     int draw = 1;     /* off while the terminal is too small after a resize */
 
@@ -321,6 +385,7 @@ static void *dsp_thread(void *arg)
 {
     (void)arg;
     pthread_setname_np(pthread_self(), "dsp");
+    setup_thread(ROLE_DSP);
     float *blocks = malloc((size_t)nblocks * FFT_N * sizeof(*blocks));
     float avg[FFT_N];
     static frame_t fr; /* the row being collected (static: 5 KB off the stack) */
@@ -421,7 +486,7 @@ static void *dsp_thread(void *arg)
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt(argc, argv, "s:t:o:qk:ch")) != -1) {
+    while ((opt = getopt(argc, argv, "s:t:o:qk:crh")) != -1) {
         switch (opt) {
         case 's': speed = atof(optarg); break;
         case 't': limit_s = atof(optarg); break;
@@ -429,15 +494,17 @@ int main(int argc, char **argv)
         case 'q': headless = 1; break;
         case 'k': nblocks = atoi(optarg); break;
         case 'c': check = 1; break;
+        case 'r': rt = 1; break;
         default:
             fprintf(opt == 'h' ? stdout : stderr,
-                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks] [-c]\n"
+                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks] [-c] [-r]\n"
                     "  -s  1 = real time (default), 0.1 = slow motion, 0 = as fast as possible\n"
                     "  -t  stop after this much simulated signal (default: until Ctrl+C)\n"
                     "  -o  start the 16 s scenario at this second (-o 8: drone already close)\n"
                     "  -q  no waterfall, print events and a summary\n"
                     "  -k  analyzed blocks per 3.3 ms buffer, 1..%d (default 64)\n"
-                    "  -c  check detections against the scenario's ground truth, exit 1 on mismatch\n",
+                    "  -c  check detections against the scenario's ground truth, exit 1 on mismatch\n"
+                    "  -r  pin adc and dsp to their own cores, ask for SCHED_FIFO (needs permission)\n",
                     argv[0], DSP_MAX_BLOCKS);
             return opt == 'h' ? 0 : 2;
         }
@@ -468,6 +535,8 @@ int main(int argc, char **argv)
                speed > 0 ? "paced" : "as fast as possible", nblocks,
                limit_s > 0 ? "" : ", Ctrl+C to stop");
 
+    if (rt)
+        choose_cpus();
     pthread_t adc, dsp, display;
     t_start_ns = now_ns();
     if ((!headless && pthread_create(&display, NULL, display_thread, NULL)) ||
@@ -504,6 +573,20 @@ int main(int argc, char **argv)
            proc_avg, percentile(proc_us, n, 0.99), BUF_SECONDS * 1e6);
     printf("  latency ADC -> detection: avg %.0f us, p99 %.0f us\n", lat_avg,
            percentile(lat_us, n, 0.99));
+    if (rt) {
+        if (cpu_of[ROLE_ADC] >= 0)
+            printf("  real-time setup: adc on CPU %d, dsp on CPU %d", cpu_of[ROLE_ADC],
+                   cpu_of[ROLE_DSP]);
+        else
+            printf("  real-time setup: too few CPUs to pin");
+        if (speed <= 0)
+            printf(", SCHED_FIFO not used with -s 0\n");
+        else if (fifo_granted[ROLE_ADC] && fifo_granted[ROLE_DSP])
+            printf(", SCHED_FIFO granted\n");
+        else
+            printf(", SCHED_FIFO denied (%s): see README, \"Real-time setup\"\n",
+                   strerror(atomic_load(&fifo_errno)));
+    }
 
     int ok = check ? check_report() : 1;
     free(proc_us);

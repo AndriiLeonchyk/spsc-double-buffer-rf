@@ -37,7 +37,7 @@ bench: rf_monitor
 # thread is checked too; script -e passes on the exit status (66 on a reported race).
 tsan: rf_monitor_tsan
 	$(NO_ASLR) ./rf_monitor_tsan -q -s 0 -t 4
-	script -qec "stty rows 40 cols 120; $(NO_ASLR) ./rf_monitor_tsan -s 0.5 -t 2" /dev/null > tsan_display.log
+	script -qec "stty rows 40 cols 120; $(NO_ASLR) ./rf_monitor_tsan -r -s 0.5 -t 2" /dev/null > tsan_display.log
 	@grep -a "ThreadSanitizer" tsan_display.log || echo "display thread: no ThreadSanitizer reports"
 
 clean:
