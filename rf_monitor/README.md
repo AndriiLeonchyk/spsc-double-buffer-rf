@@ -186,20 +186,30 @@ also ask for `SCHED_FIFO` (priorities 60 and 50), so that ordinary programs can 
 push them off the CPU. Linux grants that only with permission. Without it, the run goes on
 with pinning only, and the summary says so.
 
-Measured over 20 s in real time, without `SCHED_FIFO` (it was not permitted):
+Measured over 20 s of real time (6 127 buffers) on a 4-core / 8-thread laptop. The load is
+N busy-loop processes at normal priority.
 
-| CPU load from other programs | Without `-r` | With `-r` |
-|---|---|---|
-| none | 0 dropped, DSP p99 3.0 ms | 0 dropped, **DSP p99 2.1 ms** |
-| 3 busy processes | 436–468 dropped, p99 ~4.0 ms | 275–940 dropped, p99 3.8–9.0 ms |
-| 8 busy processes (all cores) | 3 355 dropped | 3 540 dropped |
+| Load | Options | Dropped | DSP time per buffer, avg / p99 |
+|---|---|---|---|
+| none | default | 0 | 1.3 / 2.0 ms |
+| none | `-r`, `SCHED_FIFO` granted | 0 | 1.3 / 2.2 ms |
+| 3 processes | default | 0–468 (varies between runs) | 2.0–3.0 / 3.0–4.0 ms |
+| 3 processes | `-r`, `SCHED_FIFO` granted | 0 | 1.9 / 3.0 ms |
+| 8 processes (every core) | default | 2 717 | 5.8 / 12.2 ms |
+| 8 processes | `-r`, `SCHED_FIFO` granted | 1 416 | 4.2 / 4.4 ms |
+| 8 processes | `-k 32` | 1 309 | 3.2 / 8.0 ms |
+| 8 processes | **`-r -k 32`, `SCHED_FIFO` granted** | **0** (two runs) | **2.0 / 2.1 ms** |
+| 8 processes | `-r`, pinning only (`SCHED_FIFO` denied) | 3 540 | 7.6 / 17.2 ms |
 
-On an idle machine pinning makes the DSP time steadier: the slowest 1% of buffers
-take a third less time. Under load, pinning alone does not help. Other programs share the
-pinned cores at the same priority, the laptop lowers its clock when many cores are busy,
-and a busy hyperthread sibling slows the pinned core. The DSP time then grows even on
-average. Under load, only `SCHED_FIFO` can keep the deadline, or a core reserved for the
-program (`isolcpus`). A real sensor uses both.
+What this shows:
+
+- **`SCHED_FIFO` removes the spikes.** With it, p99 is almost equal to the average: nothing
+  takes the core away from the DSP. Pinning without it does not help under load.
+- **It does not make the core faster.** When every core is busy, the laptop lowers its clock
+  and the hyperthread sibling of the DSP core is busy too, so even the average DSP time goes
+  over the 3.264 ms budget with 64 blocks. Halving the work (`-k 32`) brings it back under.
+- So a real-time pipeline needs both: priority, so that the deadline is not taken away, and
+  headroom, so that the work fits the deadline on a slowed-down core.
 
 To allow `SCHED_FIFO` for this binary only (the tool asks for your password):
 
