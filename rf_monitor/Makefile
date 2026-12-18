@@ -4,7 +4,7 @@ LDLIBS = -lm
 TSAN_FLAGS = -O1 -g -Wall -Wextra -std=gnu11 -pthread -I../shared_buffers -fsanitize=thread
 NO_ASLR    = setarch $$(uname -m) -R
 
-SRCS = main.c signal_gen.c dsp.c detect.c display.c ring_buffer.c ../shared_buffers/shared_buffers.c
+SRCS = main.c signal_gen.c dsp.c dsp_pool.c detect.c display.c ring_buffer.c ../shared_buffers/shared_buffers.c
 HDRS = rf.h ring_buffer.h ../shared_buffers/shared_buffers.h
 
 .PHONY: all run slow test bench tsan clean

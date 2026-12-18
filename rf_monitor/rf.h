@@ -66,6 +66,17 @@ void  dsp_free(void);
 /* Power spectra of nblocks evenly spaced blocks (2 averaged FFT frames each),
  * DC-centered, written to out[nblocks][FFT_N]. */
 void  dsp_block_spectra(const iq16_t *samples, int nblocks, float *out);
+void  dsp_block_spectra_range(const iq16_t *samples, int b0, int b1, int nblocks, float *out);
+
+/* ---- dsp_pool.c: spectra on several cores ---- */
+
+#define POOL_MAX_THREADS 4
+/* Starts nthreads - 1 helper threads (the caller is the first one). on_start(i) runs in
+ * helper i (1..nthreads-1) before it starts, e.g. to pin it. 0 on success. */
+int  pool_start(int nthreads, void (*on_start)(int helper));
+/* Same result as dsp_block_spectra, with the blocks split between the threads. */
+void pool_spectra(const iq16_t *samples, int nblocks, float *out);
+void pool_stop(void);
 float dsp_median(const float *x, int n);
 #define DSP_MAX_BLOCKS (FRAMES_PER_BUF / 2)
 /* First frame of block b: blocks are spread evenly over the whole buffer. */

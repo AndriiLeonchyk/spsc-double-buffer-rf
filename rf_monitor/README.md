@@ -60,6 +60,7 @@ Options of `./rf_monitor` (`-h` prints them):
 | `-q` | no waterfall: print detection events and a summary |
 | `-k N` | analyzed blocks per buffer, 1..127 (default 64) |
 | `-n N` | slots, 2..16 (default 4). `-n 2` runs on the test task's double buffer, more on the ring |
+| `-j N` | threads computing spectra, 1..4 (default 2) |
 | `-c` | check detections against the scenario's ground truth; exit status 1 on mismatch |
 | `-r` | real-time setup: pin `adc` and `dsp` to their own cores and ask for `SCHED_FIFO` (see below) |
 
@@ -214,6 +215,28 @@ Measured over 20 s in real time (6 127 buffers), one run each:
 - **More slots do not help a DSP that is too slow on average.** Under constant load the
   DSP time per buffer comes close to the 3.264 ms budget, so a queue of any length
   eventually fills up. That needs less work per buffer (`-k`), more cores, or `SCHED_FIFO` (below).
+
+### Spectra on two cores (`-j`)
+
+The analyzed blocks of a buffer are independent, so [`dsp_pool.c`](dsp_pool.c) splits them:
+the `dsp` thread computes the first half and a helper thread `dsp1` the second half at
+the same time. The hand-off uses the same tools as the ring: the job is published with a
+release store and a futex wake-up, and each helper reports "done" with a release
+increment that the `dsp` thread reads with acquire before it releases the slot.
+Averaging, the noise floor and detection stay in the `dsp` thread.
+
+Measured over 20 s in real time:
+
+| Conditions | `-j 1` | `-j 2` (default) |
+|---|---|---|
+| idle: DSP time per buffer, avg / p99 | 1.37–1.43 / 2.25–2.40 ms | **1.02–1.08 / 1.69–1.72 ms** |
+| 3 busy processes: DSP time per buffer, avg / p99 | 2.03–2.31 / 3.28–3.40 ms | **1.73–1.75 / 1.86–1.93 ms** |
+| 8 busy processes (no `SCHED_FIFO`): dropped | 2 009 | 1 028 |
+| as fast as possible (`-s 0`): speed | 2.95x real time | **4.34x real time** |
+
+The gain is less than 2x because only the FFTs are split. With `-j 3` the pipeline is
+slower than with 2 on this 4-core laptop: the signal generator needs a core too, and
+the threads start to share hyperthreads.
 
 ### Real-time setup (`-r`)
 

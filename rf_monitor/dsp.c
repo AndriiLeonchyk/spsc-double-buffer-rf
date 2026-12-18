@@ -79,9 +79,8 @@ void fft_run(const fft_plan_t *p, cf_t *x, int inverse)
 
 /* ---- spectra for the reader thread ---- */
 
-static fft_plan_t plan;
+static fft_plan_t plan; /* read-only after dsp_init: shared by all DSP threads */
 static float window[FFT_N]; /* Hann: lower sidelobes, so a strong signal does not smear */
-static cf_t frame[FFT_N];
 
 int dsp_init(void)
 {
@@ -103,7 +102,14 @@ void dsp_free(void)
  */
 void dsp_block_spectra(const iq16_t *samples, int nblocks, float *out)
 {
-    for (int b = 0; b < nblocks; b++) {
+    dsp_block_spectra_range(samples, 0, nblocks, nblocks, out);
+}
+
+/* Blocks b0..b1-1 only. Blocks are independent, so threads can share the work (dsp_pool.c). */
+void dsp_block_spectra_range(const iq16_t *samples, int b0, int b1, int nblocks, float *out)
+{
+    cf_t frame[FFT_N]; /* per call: several threads may run this at once */
+    for (int b = b0; b < b1; b++) {
         float *pw = out + (size_t)b * FFT_N;
         memset(pw, 0, FFT_N * sizeof(*pw));
         for (int f = 0; f < 2; f++) {
