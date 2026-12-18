@@ -1,0 +1,13 @@
+# build outputs
+shared_buffers/test_throughput
+shared_buffers/test_unit
+shared_buffers/test_tsan
+rf_monitor/rf_monitor
+rf_monitor/rf_monitor_tsan
+*.o
+
+# editor settings
+.vscode/
+
+# personal notes, not part of the project
+SKILL.md

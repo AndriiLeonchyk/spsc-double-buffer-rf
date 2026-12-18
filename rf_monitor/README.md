@@ -1,0 +1,165 @@
+# RF monitor: drone signal detection on top of the double buffer
+
+A small, self-contained demo that puts the [double buffer](../shared_buffers) to work.
+A simulated receiver ("virtual ADC") streams 80 MHz of I/Q samples through the two 1 MB
+buffers to a DSP thread. The DSP thread computes spectra, finds drone-like radio signals and
+draws a live waterfall in the terminal. No hardware and no libraries are needed.
+
+![Waterfall in slow motion: Wi-Fi bursts on the left, frequency hops of the control link as dots, continuous video link on the right](docs/waterfall_slow.png)
+
+*Slow motion (`make slow`), time runs down. Left: Wi-Fi-like bursts at −25 MHz.
+Dots across the band: the drone's control link hopping 500 times per second.
+Right: the drone's continuous video link at +15 MHz.*
+
+## Run
+
+```bash
+make
+```
+
+Live waterfall in real time (Ctrl+C to quit):
+
+```bash
+make run
+```
+
+Slow motion (10x slower, starting when the drone approaches), where individual hops are visible:
+
+```bash
+make slow
+```
+
+One full 16 s scenario in real time, printing only detection events and a summary:
+
+```bash
+make test
+```
+
+How fast the pipeline can go without real-time pacing:
+
+```bash
+make bench
+```
+
+Options of `./rf_monitor` (`-h` prints them):
+
+| Option | Meaning |
+|---|---|
+| `-s SPEED` | 1 = real time (default), 0.1 = slow motion, 0 = as fast as possible |
+| `-t SEC` | stop after this much simulated signal (default: until Ctrl+C) |
+| `-o SEC` | start the scenario at this second (`-o 8`: the drone is already close) |
+| `-q` | no waterfall: print detection events and a summary |
+| `-k N` | analyzed blocks per buffer, 1..127 (default 64) |
+
+## What is on the screen
+
+- **Waterfall:** each row is the spectrum of the latest signal, new rows enter at the bottom.
+  Horizontal axis: −40 … +40 MHz around the receiver frequency. Color: dB above the noise
+  floor, from black (noise) through blue, green and yellow to red (30 dB and more).
+- **Status lines:** simulated time and the scenario's ground truth; pipeline health
+  (buffers, drops, DSP load, latency); what the detector currently sees; the verdict; the
+  last detection event.
+
+## How it works
+
+```
+ [adc thread]                 shared_buffers                 [dsp thread]
+  virtual ADC  ── zero-copy ──►  2 x 1 MB  ── zero-copy ──►  FFT → detection → waterfall
+  80 MS/s, 14-bit I/Q          (ping-pong)                    drops counted, not waited for
+```
+
+- **Stream format.** One buffer = 32-byte header (sequence number, sample index, timestamp)
+  + 261 120 complex samples (int16 I/Q, 14-bit range) = **3.264 ms of an 80 MHz band**.
+- **The ADC never waits.** Every 3.264 ms the `adc` thread needs a free slot. If both slots
+  are still busy, the buffer is dropped and counted as an overrun, the way a real ADC
+  behaves. The `dsp` thread sees the gap through the sequence numbers.
+- **Zero-copy on both sides.** The `adc` thread generates samples straight into the slot
+  (`acquire_write` / `commit_write`). The `dsp` thread computes spectra straight from the
+  slot (`acquire_read`), then releases it at once, before detection and drawing, to keep
+  the slot busy for as short a time as possible.
+
+### Simulated scene
+
+| Signal | Model | Where |
+|---|---|---|
+| Noise | Gaussian, the reference level | whole band |
+| Drone control link | narrowband FSK (±200 kHz), hops between 60 channels every 2 ms (500 hops/s) | −37.5 … +36.25 MHz |
+| Drone video link | continuous 10 MHz wideband signal | +15 MHz |
+| Wi-Fi-like interferer | 18 MHz bursts, on about 15% of the time | −25 MHz |
+
+A 16 s scenario loops: no drone (0–2 s), the drone powers on far away and approaches,
+its signals growing by about 18 dB (2–9 s), stays close (9–11 s), leaves (11–14 s),
+no drone (14–16 s). The video link is on from 3 s to 13 s.
+
+These are models of drone-like signals, not any real vendor's protocol.
+
+### Detection
+
+Per short-time spectrum (2 averaged 1024-point FFT frames, 25.6 µs of signal):
+
+1. The noise floor is the median of the buffer's average spectrum (signals occupy a
+   minority of bins, so the median is noise).
+2. Bins more than 8 dB above the floor are occupied; occupied bins form runs.
+3. A short, isolated run (2–20 bins, up to 1.6 MHz) is a narrowband signal; a long run
+   (48+ bins, 3.75 MHz and more) is a wideband one.
+
+Per 0.25 s window:
+
+- **FHSS control link:** a narrowband signal is present most of the time and keeps
+  changing frequency. The hop rate is 1 / average dwell time, measured only over dwells
+  observed from hop to hop. A hop into a channel hidden under a wideband signal removes
+  a measurement instead of biasing the rate.
+- **Wideband:** per-bin occupancy separates continuous signals (video-like, occupied at
+  least half the time) from bursty ones (Wi-Fi-like).
+- **Verdict "drone":** an FHSS control link together with a continuous wideband link.
+- State changes need 2 windows in a row, so a weak signal near the threshold does not
+  flood the log.
+
+## Results
+
+Laptop, 4 cores / 8 threads, x86_64, Linux 6.8, gcc 11.4, `-O3`, 64 blocks per buffer.
+
+Detection events over one scenario (`make test`):
+
+```
+t=  0.50 s  + bursty wideband 18.2 MHz @ -25.0 MHz (Wi-Fi-like)
+t=  3.52 s  + continuous wideband 10.2 MHz @ +15.0 MHz (video-like), SNR 14 dB
+t=  4.52 s  + FHSS control link: ~532 hops/s over -37.7..+38.1 MHz, SNR 10 dB
+t=  4.52 s  + DRONE DETECTED: control link + video link
+t= 13.57 s  - continuous wideband signal lost
+t= 13.57 s  - drone signals gone
+t= 13.82 s  - FHSS control link lost
+```
+
+- The video link is found 0.5 s after it starts (two 0.25 s windows of debounce).
+- The control link is found at 4.5 s, when it reaches about 10 dB above the noise:
+  earlier the drone is too far. The loss is reported 0.3–0.6 s after the signals stop.
+- Measured hop rate: 456–578 hops/s, against the true 500.
+
+Pipeline:
+
+| Mode | Result |
+|---|---|
+| Real time (`make test`) | 4 901–4 902 of 4 902 buffers processed (0–1 dropped), DSP load ~45%, DSP time per buffer avg 1.2–1.5 ms, p99 ~3 ms against a 3.264 ms budget |
+| As fast as possible (`make bench`) | 2.6–2.7x real time, ~810 MB/s of I/Q, no drops |
+| ThreadSanitizer (`make tsan`) | no warnings |
+| AddressSanitizer + UBSan | no errors |
+
+Where the time goes per buffer (measured separately): signal generation ~0.45 ms,
+128 FFTs of 1024 points ~1.0 ms, averaging + median + detection ~0.1 ms.
+
+Speeding up the generator was a lesson in itself: the first version took 1.45 ms per buffer.
+The hot loop did not vectorize because of float branches in rounding; precomputed FSK
+tones, padded tables and integer clipping brought it down to 0.45 ms.
+
+## Limits and next steps
+
+- **One receive channel.** A direction finder needs several coherent channels. Next step:
+  4 simulated antennas with a phase shift that depends on the drone's angle, and a bearing
+  estimate from phase differences (the principle of a passive direction finder).
+- **The FFT is a plain radix-2 in C.** FFTW, SIMD intrinsics (NEON on ARM) or, in a real
+  sensor, the FPGA would be several times faster and allow analyzing every frame.
+- **Synthetic signals.** The scene is a model. Recorded I/Q from an SDR (RTL-SDR, HackRF)
+  could replace the generator without changing the rest of the pipeline.
+- **The terminal is the UI.** In a product the detections would go out over the network
+  (for example to a UTM system), not to a screen.

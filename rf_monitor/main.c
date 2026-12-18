@@ -1,0 +1,334 @@
+/*
+ * RF monitor: two threads connected by the double buffer from ../shared_buffers.
+ *
+ *   "adc" (writer)  produces one buffer of I/Q samples every 3.264 ms of simulated time,
+ *                   straight into a free slot (zero-copy). Like a real ADC it cannot wait:
+ *                   if both slots are still busy at its deadline, the buffer is dropped
+ *                   and counted as an overrun.
+ *   "dsp" (reader)  takes the ready slot in place (zero-copy), computes spectra, releases
+ *                   the slot, then runs detection and draws the waterfall.
+ *
+ * Options:
+ *   -s SPEED  time scale: 1 = real time (80 MS/s, default), 0.1 = slow motion,
+ *             0 = as fast as possible (lossless benchmark: the writer waits instead of dropping)
+ *   -t SEC    stop after SEC seconds of simulated signal (default: run until Ctrl+C)
+ *   -o SEC    start the 16 s scenario at this second (e.g. -o 8: the drone is already close)
+ *   -q        no waterfall: print detection events and a summary (for logs and CI)
+ *   -k N      analyzed blocks per buffer, 1..127 (default 64)
+ */
+#define _GNU_SOURCE /* pthread_setname_np */
+#include "rf.h"
+
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static double speed = 1.0, limit_s, offset_s;
+static int headless, nblocks = 64;
+
+static atomic_int stop, writer_done;
+static unsigned long drops, written;            /* writer only */
+static unsigned long processed, gaps;           /* reader only */
+static double *proc_us, *lat_us;                /* reader only, one entry per buffer */
+static size_t stats_cap;
+static uint64_t t_start_ns, t_end_ns;
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void sleep_until(uint64_t t)
+{
+    struct timespec ts = { (time_t)(t / 1000000000ull), (long)(t % 1000000000ull) };
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0 && !stop)
+        ;
+}
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
+
+static void *adc_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np(pthread_self(), "adc");
+    uint64_t limit = limit_s > 0 ? (uint64_t)(limit_s / BUF_SECONDS + 0.5) : UINT64_MAX;
+    uint64_t first = (uint64_t)(offset_s / BUF_SECONDS + 0.5); /* scenario start offset */
+
+    for (uint64_t seq = 0; seq < limit && !stop; seq++) {
+        if (speed > 0) /* the buffer is "captured" at the end of its time slot */
+            sleep_until(t_start_ns + (uint64_t)((seq + 1) * BUF_SECONDS / speed * 1e9));
+
+        unsigned char *slot;
+        while ((slot = acquire_write()) == NULL && speed == 0 && !stop)
+            sched_yield(); /* benchmark mode: lossless, wait for the reader */
+        if (!slot) {
+            drops++; /* overrun: the ADC cannot pause, this buffer is lost */
+            continue;
+        }
+        rf_hdr_t h = { .seq = seq, .sample_index = (first + seq) * SAMPLES_PER_BUF };
+        gen_fill((iq16_t *)(slot + sizeof(h)), h.sample_index);
+        h.t_write_ns = now_ns();
+        memcpy(slot, &h, sizeof(h));
+        commit_write();
+        written++;
+    }
+    atomic_store_explicit(&writer_done, 1, memory_order_release);
+    return NULL;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double percentile(double *v, size_t n, double p)
+{
+    if (!n)
+        return 0;
+    qsort(v, n, sizeof(*v), cmp_double);
+    size_t i = (size_t)(p * (double)(n - 1) + 0.5);
+    return v[i];
+}
+
+static void record(double proc, double lat)
+{
+    if (processed >= stats_cap) {
+        size_t cap = stats_cap ? stats_cap * 2 : 4096;
+        double *a = realloc(proc_us, cap * sizeof(*a));
+        double *b = a ? realloc(lat_us, cap * sizeof(*b)) : NULL;
+        if (!a || !b) { /* keep going without more stats */
+            proc_us = a ? a : proc_us;
+            return;
+        }
+        proc_us = a;
+        lat_us = b;
+        stats_cap = cap;
+    }
+    proc_us[processed] = proc;
+    lat_us[processed] = lat;
+}
+
+static void status_lines(const scenario_t *sc, double t_sim, double load, double lat_p99_ms,
+                         const char *last_event)
+{
+    const det_report_t *r = det_report();
+    char l[DISP_STATUS_LINES][320];
+    const char *lines[DISP_STATUS_LINES];
+
+    snprintf(l[0], sizeof(l[0]), " t = %6.2f s   scenario (ground truth): %-22s  speed %.2gx",
+             t_sim, sc->phase, speed);
+    snprintf(l[1], sizeof(l[1]),
+             " pipeline: %lu buffers, dropped %lu, DSP load %3.0f%%, latency p99 %.2f ms", processed,
+             drops, load * 100, lat_p99_ms);
+
+    int n = snprintf(l[2], sizeof(l[2]), " detected:");
+    if (r->fhss)
+        n += snprintf(l[2] + n, sizeof(l[2]) - n, " FHSS %.0f hops/s, SNR %.0f dB |", r->hop_rate,
+                      r->narrow_snr_db);
+    if (r->carrier)
+        n += snprintf(l[2] + n, sizeof(l[2]) - n, " fixed carrier |");
+    for (int i = 0; i < r->nbands && n < (int)sizeof(l[2]) - 80; i++)
+        n += snprintf(l[2] + n, sizeof(l[2]) - n, " %s %.0f MHz @ %+.0f MHz |",
+                      r->band[i].continuous ? "video-like" : "Wi-Fi-like",
+                      r->band[i].width_hz / 1e6, r->band[i].center_hz / 1e6);
+    if (!r->fhss && !r->carrier && !r->nbands)
+        snprintf(l[2] + n, sizeof(l[2]) - n, " nothing above the noise floor");
+
+    snprintf(l[3], sizeof(l[3]), "%s", r->drone ? " \x1b[1;97;41m VERDICT: DRONE (control + video link) "
+                                               : " \x1b[1;30;42m VERDICT: no drone ");
+    snprintf(l[4], sizeof(l[4]), " last event: %s", last_event);
+    for (int i = 0; i < DISP_STATUS_LINES; i++)
+        lines[i] = l[i];
+    disp_status(lines, DISP_STATUS_LINES);
+}
+
+static void *dsp_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np(pthread_self(), "dsp");
+    float *blocks = malloc((size_t)nblocks * FFT_N * sizeof(*blocks));
+    float avg[FFT_N], row[FFT_N];
+    if (!blocks) {
+        perror("malloc");
+        exit(1);
+    }
+    memset(row, 0, sizeof(row));
+    char last_event[160] = "-", ev[160];
+    uint64_t last_row_ns = 0, prev_seq = 0;
+    float row_floor = 0;
+    int row_buffers = 0;
+    double busy_us = 0, slot_us = 0; /* for the DSP load over the last status period */
+    double lat_recent[512];
+    int lat_n = 0;
+
+    for (;;) {
+        int done = atomic_load_explicit(&writer_done, memory_order_acquire);
+        const unsigned char *slot = acquire_read();
+        if (!slot) {
+            if (done)
+                break;
+            if (speed > 0) {
+                struct timespec ts = { 0, 100000 }; /* idle: do not burn a core */
+                nanosleep(&ts, NULL);
+            } else {
+                sched_yield();
+            }
+            continue;
+        }
+        uint64_t t0 = now_ns();
+        rf_hdr_t h;
+        memcpy(&h, slot, sizeof(h));
+        dsp_block_spectra((const iq16_t *)(slot + sizeof(h)), nblocks, blocks);
+        release_read(); /* samples are no longer needed: free the slot for the ADC early */
+
+        if (processed && h.seq != prev_seq + 1)
+            gaps++;
+        prev_seq = h.seq;
+        for (int k = 0; k < FFT_N; k++) {
+            float s = 0;
+            for (int b = 0; b < nblocks; b++)
+                s += blocks[(size_t)b * FFT_N + k];
+            avg[k] = s / nblocks;
+        }
+        float floor = dsp_median(avg, FFT_N);
+        double t_sim = (double)(h.sample_index + SAMPLES_PER_BUF) / SAMPLE_RATE;
+        det_buffer(blocks, nblocks, floor, t_sim);
+
+        while (det_poll_event(ev, sizeof(ev))) {
+            if (headless)
+                printf("%s\n", ev);
+            snprintf(last_event, sizeof(last_event), "%s", ev);
+        }
+
+        uint64_t t1 = now_ns();
+        double proc = (t1 - t0) / 1e3, lat = (t1 - h.t_write_ns) / 1e3;
+        record(proc, lat);
+        processed++;
+        busy_us += proc;
+        slot_us += BUF_SECONDS * 1e6 / (speed > 0 ? speed : 1);
+        lat_recent[lat_n++ % 512] = lat;
+
+        if (headless)
+            continue;
+        /* one waterfall row per ~40 ms of wall time: max-hold over the buffers in between */
+        for (int k = 0; k < FFT_N; k++)
+            if (avg[k] > row[k])
+                row[k] = avg[k];
+        row_floor += floor;
+        row_buffers++;
+        if (t1 - last_row_ns >= 40000000ull) {
+            scenario_t sc;
+            gen_scenario(h.sample_index, &sc);
+            int n = lat_n < 512 ? lat_n : 512;
+            double tmp[512];
+            memcpy(tmp, lat_recent, (size_t)n * sizeof(*tmp));
+            disp_row(row, row_floor / row_buffers);
+            status_lines(&sc, t_sim, busy_us / slot_us, percentile(tmp, (size_t)n, 0.99) / 1e3,
+                         last_event);
+            memset(row, 0, sizeof(row));
+            row_floor = 0;
+            row_buffers = 0;
+            last_row_ns = t1;
+        }
+    }
+    free(blocks);
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    int opt;
+    while ((opt = getopt(argc, argv, "s:t:o:qk:h")) != -1) {
+        switch (opt) {
+        case 's': speed = atof(optarg); break;
+        case 't': limit_s = atof(optarg); break;
+        case 'o': offset_s = atof(optarg); break;
+        case 'q': headless = 1; break;
+        case 'k': nblocks = atoi(optarg); break;
+        default:
+            fprintf(opt == 'h' ? stdout : stderr,
+                    "usage: %s [-s speed] [-t seconds] [-o seconds] [-q] [-k blocks]\n"
+                    "  -s  1 = real time (default), 0.1 = slow motion, 0 = as fast as possible\n"
+                    "  -t  stop after this much simulated signal (default: until Ctrl+C)\n"
+                    "  -o  start the 16 s scenario at this second (-o 8: drone already close)\n"
+                    "  -q  no waterfall, print events and a summary\n"
+                    "  -k  analyzed blocks per 3.3 ms buffer, 1..%d (default 64)\n",
+                    argv[0], DSP_MAX_BLOCKS);
+            return opt == 'h' ? 0 : 2;
+        }
+    }
+    if (speed < 0 || offset_s < 0 || nblocks < 1 || nblocks > DSP_MAX_BLOCKS) {
+        fprintf(stderr, "bad option value, see -h\n");
+        return 2;
+    }
+
+    init_buffs();
+    if (gen_init(0x5EED) || dsp_init()) {
+        fprintf(stderr, "init failed (out of memory)\n");
+        return 1;
+    }
+    det_init();
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    if (!headless && disp_init() != 0) {
+        fprintf(stderr, "terminal too small or not a terminal; running with -q\n");
+        headless = 1;
+    }
+    if (headless)
+        printf("RF monitor: %s, %d blocks/buffer%s\n",
+               speed > 0 ? "paced" : "as fast as possible", nblocks,
+               limit_s > 0 ? "" : ", Ctrl+C to stop");
+
+    pthread_t adc, dsp;
+    t_start_ns = now_ns();
+    if (pthread_create(&dsp, NULL, dsp_thread, NULL) || pthread_create(&adc, NULL, adc_thread, NULL)) {
+        fprintf(stderr, "pthread_create failed\n");
+        return 1;
+    }
+    pthread_join(adc, NULL);
+    pthread_join(dsp, NULL);
+    t_end_ns = now_ns();
+    if (!headless)
+        disp_close();
+
+    /* ---- summary ---- */
+    double wall = (t_end_ns - t_start_ns) / 1e9;
+    double sim = processed * BUF_SECONDS;
+    size_t n = processed < stats_cap ? processed : stats_cap;
+    double proc_avg = 0, lat_avg = 0;
+    for (size_t i = 0; i < n; i++) {
+        proc_avg += proc_us[i];
+        lat_avg += lat_us[i];
+    }
+    if (n) {
+        proc_avg /= n;
+        lat_avg /= n;
+    }
+    printf("\nsummary: %.2f s of signal in %.2f s (%.2fx real time)\n", sim, wall, sim / wall);
+    printf("  buffers: written %lu, processed %lu, dropped by ADC %lu, sequence gaps %lu\n",
+           written, processed, drops, gaps);
+    printf("  throughput: %.0f MB/s of I/Q\n", processed * (double)BUFF_SIZE / 1048576.0 / wall);
+    printf("  DSP time per buffer: avg %.0f us, p99 %.0f us (budget %.0f us at real time)\n",
+           proc_avg, percentile(proc_us, n, 0.99), BUF_SECONDS * 1e6);
+    printf("  latency ADC -> detection: avg %.0f us, p99 %.0f us\n", lat_avg,
+           percentile(lat_us, n, 0.99));
+
+    free(proc_us);
+    free(lat_us);
+    dsp_free();
+    return 0;
+}
