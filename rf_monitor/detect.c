@@ -206,6 +206,8 @@ static void finish_window(double t)
 
     /* narrowband */
     double presence = (double)d.narrow_blocks / d.blocks;
+    r->narrow_presence = presence;
+    r->dwells = d.dwells;
     r->hop_rate = d.dwells > 0 ? d.dwells / d.dwell_sum : 0;
     if (presence >= FHSS_PRESENCE) {
         r->fhss = d.dwells >= FHSS_MIN_DWELLS && r->hop_rate >= FHSS_MIN_RATE;

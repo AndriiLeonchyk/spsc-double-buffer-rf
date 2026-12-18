@@ -98,6 +98,8 @@ typedef struct {
     double hop_rate;           /* hops per second */
     double f_lo_hz, f_hi_hz;   /* range covered by the hops */
     float narrow_snr_db;
+    double narrow_presence;    /* share of blocks with a narrowband sighting */
+    int dwells;                /* complete dwells (hop to hop) measured in the window */
     int nbands;
     det_band_t band[DET_MAX_BANDS];
     int drone;                 /* verdict: control link + continuous wideband link */

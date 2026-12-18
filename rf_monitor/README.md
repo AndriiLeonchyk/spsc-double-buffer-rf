@@ -163,8 +163,11 @@ check against ground truth (126 windows of 0.25 s):
   [PASS] drone close: verdict DRONE in 48 of 48 windows (need 90%)
   [PASS] no drone: false DRONE verdict in 0 of 26 windows (allow 5%)
   [PASS] hop rate while close: 494 hops/s (true 500, allow 400..600)
+  [PASS] no drone: false FHSS or carrier in 0 of 26 windows (allow 5%)
   [PASS] Wi-Fi-like interferer found in 126 of 126 windows (need 80%)
   [PASS] lossless mode: 0 drops, 0 sequence gaps (need 0)
+  info: while close, control link seen in 80% of blocks, 65 complete dwells per window, hop rate error 9 hops/s on average
+  info: drone on (any distance): FHSS found in 73 of 95 windows
 CHECK: PASS
 ```
 
@@ -288,6 +291,19 @@ The hot loop did not vectorize because of float branches in rounding; precompute
 tones, padded tables and integer clipping brought it down to 0.45 ms.
 
 ## Limits and next steps
+
+- **Tried and rejected: CFAR for the control link.** A greatest-of CA-CFAR (each bin
+  against the mean of 16 bins on each side, 6 guard bins) was compared with the global
+  threshold over 64 s of the scenario. It found nothing more: the control link was seen in
+  76–78% of blocks against 80%, the hop rate was off by 10–24 hops/s against 9. The
+  first version even reported 3 144 hops/s, because its noisier local estimate let 2-bin
+  noise spikes through, and each spike counted as two hops. In this scene the noise
+  floor is flat, and a hop that lands under the video link is about 6 dB weaker than the
+  video in the same bins, so no threshold can see it. CFAR pays off with an uneven floor
+  (filter roll-off of a real front end) or strong interferers next to weak signals, so it
+  belongs with real recorded I/Q, not with this simulation. The check mode now also counts
+  false narrowband detections without a drone and prints the hop rate error, which is how
+  the comparison was made.
 
 - **One receive channel.** A direction finder needs several coherent channels. Next step:
   4 simulated antennas with a phase shift that depends on the drone's angle, and a bearing

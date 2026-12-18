@@ -231,8 +231,12 @@ static struct {
     int close, close_drone;     /* windows with the drone close; ... with the verdict "drone" */
     int empty, empty_drone;     /* windows with no drone at all; ... with a false verdict */
     int total, wifi;            /* all windows; ... with the Wi-Fi-like interferer found */
-    double hop_sum;
+    double hop_sum, hop_err_sum; /* hop rate while close, and its error against 500 */
     int hop_n;
+    double presence_sum;        /* narrowband sightings while close (share of blocks) */
+    int dwell_sum;              /* complete dwells measured while close */
+    int on, on_fhss;            /* windows with the drone on at any distance; ... FHSS found */
+    int empty_narrow;           /* windows without a drone that still report FHSS or a carrier */
     double last_t;
 } chk = { .last_t = -1 };
 
@@ -251,16 +255,24 @@ static void check_window(const det_report_t *r)
             chk.wifi++;
             break;
         }
+    if (sc.drone_on) {
+        chk.on++;
+        chk.on_fhss += r->fhss;
+    }
     if (sc.drone_on && sc.video_on && sc.approach >= 0.6) {
         chk.close++;
         chk.close_drone += r->drone;
+        chk.presence_sum += r->narrow_presence;
+        chk.dwell_sum += r->dwells;
         if (r->fhss) {
             chk.hop_sum += r->hop_rate;
+            chk.hop_err_sum += fabs(r->hop_rate - 500.0);
             chk.hop_n++;
         }
     } else if ((ts >= 14.5 || ts < 2.0) && !sc.drone_on) { /* whole window without the drone */
         chk.empty++;
         chk.empty_drone += r->drone;
+        chk.empty_narrow += r->fhss || r->carrier;
     }
 }
 
@@ -282,12 +294,23 @@ static int check_report(void)
     CHECK(chk.empty > 0 && chk.empty_drone <= 0.05 * chk.empty,
           "no drone: false DRONE verdict in %d of %d windows (allow 5%%)", chk.empty_drone, chk.empty);
     CHECK(hop >= 400 && hop <= 600, "hop rate while close: %.0f hops/s (true 500, allow 400..600)", hop);
+    CHECK(chk.empty > 0 && chk.empty_narrow <= 0.05 * chk.empty,
+          "no drone: false FHSS or carrier in %d of %d windows (allow 5%%)", chk.empty_narrow,
+          chk.empty);
     CHECK(chk.total > 0 && chk.wifi >= 0.8 * chk.total,
           "Wi-Fi-like interferer found in %d of %d windows (need 80%%)", chk.wifi, chk.total);
     if (speed == 0)
         CHECK(drops == 0 && gaps == 0, "lossless mode: %lu drops, %lu sequence gaps (need 0)",
               (unsigned long)drops, gaps);
 #undef CHECK
+    if (chk.close)
+        printf("  info: while close, control link seen in %.0f%% of blocks, %.0f complete dwells"
+               " per window, hop rate error %.0f hops/s on average\n",
+               100 * chk.presence_sum / chk.close, (double)chk.dwell_sum / chk.close,
+               chk.hop_n ? chk.hop_err_sum / chk.hop_n : 0.0);
+    if (chk.on)
+        printf("  info: drone on (any distance): FHSS found in %d of %d windows\n", chk.on_fhss,
+               chk.on);
     if (chk.close == 0 || chk.empty == 0)
         printf("  note: run at least one full scenario (-t 16 or more)\n");
     printf("CHECK: %s\n", ok ? "PASS" : "FAIL");
@@ -570,6 +593,7 @@ int main(int argc, char **argv)
                     "  -k  analyzed blocks per 3.3 ms buffer, 1..%d (default 64)\n"
                     "  -n  slots, 2..%d (default 4); 2 = the test task's double buffer, more = a ring\n"
                     "  -j  threads computing spectra, 1..%d (default 2)\n"
+
                     "  -c  check detections against the scenario's ground truth, exit 1 on mismatch\n"
                     "  -r  pin adc and dsp to their own cores, ask for SCHED_FIFO (needs permission)\n",
                     argv[0], DSP_MAX_BLOCKS, RB_MAX_SLOTS, POOL_MAX_THREADS);
