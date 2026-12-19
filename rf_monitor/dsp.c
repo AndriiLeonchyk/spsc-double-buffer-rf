@@ -98,7 +98,8 @@ void dsp_free(void)
  * The buffer holds FRAMES_PER_BUF frames (12.8 us each). Computing all 255 FFTs per
  * 3.3 ms buffer would load a core almost fully, so only nblocks evenly spaced blocks
  * are analyzed; each block averages 2 adjacent frames to reduce noise variance.
- * Hops last 2 ms, so a block every ~40 us still sees every one of them.
+ * With the default 64 blocks one starts every ~51 us (~102 us with -k 32), so every
+ * 2 ms hop is seen many times.
  */
 void dsp_block_spectra(const iq16_t *samples, int nblocks, float *out)
 {

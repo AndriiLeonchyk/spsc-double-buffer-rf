@@ -58,10 +58,16 @@ static atomic_int stop, writer_done, resized;
 static unsigned long written;                   /* writer only */
 static atomic_ulong drops;                      /* written by the writer, shown by the reader */
 static unsigned long processed, gaps;           /* reader only */
-static double *proc_us, *lat_us;                /* reader only, one entry per buffer */
-static size_t stats_cap;
 static uint64_t t_start_ns, t_end_ns;
 
+/*
+ * Per-buffer DSP time and latency for the summary, as histograms with 1 us bins: fixed
+ * size, allocated before the threads start, so the DSP thread never allocates memory and
+ * a run of any length uses the same 1.6 MB. The last bin collects everything >= 100 ms.
+ */
+#define HIST_US 100000
+static unsigned long proc_hist[HIST_US + 1], lat_hist[HIST_US + 1]; /* reader only */
+static double proc_sum_us, lat_sum_us;
 /* One waterfall row and its status text, passed from the DSP thread to the display thread. */
 typedef struct {
     float row[FFT_N];
@@ -365,22 +371,32 @@ static double percentile(double *v, size_t n, double p)
     return v[i];
 }
 
+static void hist_add(unsigned long *h, double us)
+{
+    long i = us > 0 ? (long)us : 0;
+    h[i < HIST_US ? i : HIST_US]++;
+}
+
+/* Same rank as percentile() above: the value at position round(p * (n - 1)). */
+static double hist_percentile(const unsigned long *h, unsigned long n, double p)
+{
+    if (!n)
+        return 0;
+    unsigned long rank = (unsigned long)(p * (double)(n - 1) + 0.5), seen = 0;
+    for (long i = 0; i < HIST_US; i++) {
+        seen += h[i];
+        if (seen > rank)
+            return (double)i;
+    }
+    return HIST_US;
+}
+
 static void record(double proc, double lat)
 {
-    if (processed >= stats_cap) {
-        size_t cap = stats_cap ? stats_cap * 2 : 4096;
-        double *a = realloc(proc_us, cap * sizeof(*a));
-        double *b = a ? realloc(lat_us, cap * sizeof(*b)) : NULL;
-        if (!a || !b) { /* keep going without more stats */
-            proc_us = a ? a : proc_us;
-            return;
-        }
-        proc_us = a;
-        lat_us = b;
-        stats_cap = cap;
-    }
-    proc_us[processed] = proc;
-    lat_us[processed] = lat;
+    hist_add(proc_hist, proc);
+    hist_add(lat_hist, lat);
+    proc_sum_us += proc;
+    lat_sum_us += lat;
 }
 
 static void status_lines(char l[DISP_STATUS_LINES][320], const scenario_t *sc, double t_sim,
@@ -610,6 +626,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "init failed (out of memory)\n");
         return 1;
     }
+    /* touch every page of the histograms now, not on the first long latency at run time */
+    memset(proc_hist, 0, sizeof(proc_hist));
+    memset(lat_hist, 0, sizeof(lat_hist));
     if (gen_init(0x5EED) || dsp_init()) {
         fprintf(stderr, "init failed (out of memory)\n");
         return 1;
@@ -655,16 +674,8 @@ int main(int argc, char **argv)
     /* ---- summary ---- */
     double wall = (t_end_ns - t_start_ns) / 1e9;
     double sim = processed * BUF_SECONDS;
-    size_t n = processed < stats_cap ? processed : stats_cap;
-    double proc_avg = 0, lat_avg = 0;
-    for (size_t i = 0; i < n; i++) {
-        proc_avg += proc_us[i];
-        lat_avg += lat_us[i];
-    }
-    if (n) {
-        proc_avg /= n;
-        lat_avg /= n;
-    }
+    double proc_avg = processed ? proc_sum_us / processed : 0;
+    double lat_avg = processed ? lat_sum_us / processed : 0;
     printf("\nsummary: %.2f s of signal in %.2f s (%.2fx real time)\n", sim, wall, sim / wall);
     printf("  buffers: written %lu, processed %lu, dropped by ADC %lu, sequence gaps %lu\n",
            written, processed, (unsigned long)drops, gaps);
@@ -675,9 +686,9 @@ int main(int argc, char **argv)
         printf("  buffer: the test task's double buffer (2 x 1 MB)\n");
     printf("  throughput: %.0f MB/s of I/Q\n", processed * (double)RB_SLOT_SIZE / 1048576.0 / wall);
     printf("  DSP time per buffer: avg %.0f us, p99 %.0f us (budget %.0f us at real time)\n",
-           proc_avg, percentile(proc_us, n, 0.99), BUF_SECONDS * 1e6);
+           proc_avg, hist_percentile(proc_hist, processed, 0.99), BUF_SECONDS * 1e6);
     printf("  latency ADC -> detection: avg %.0f us, p99 %.0f us\n", lat_avg,
-           percentile(lat_us, n, 0.99));
+           hist_percentile(lat_hist, processed, 0.99));
     if (rt) {
         if (cpu_of[ROLE_ADC] >= 0) {
             printf("  real-time setup: adc on CPU %d, dsp on CPU %d", cpu_of[ROLE_ADC],
@@ -700,8 +711,6 @@ int main(int argc, char **argv)
     }
 
     int ok = check ? check_report() : 1;
-    free(proc_us);
-    free(lat_us);
     dsp_free();
     if (use_ring())
         rb_free();

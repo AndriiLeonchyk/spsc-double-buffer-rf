@@ -63,7 +63,11 @@ make demo
   where a wrong acquire/release would show up.
 - The RF monitor runs an 80 MHz, 14-bit I/Q stream in real time on a laptop (DSP load ~45%),
   detects a frequency-hopping control link and a video link, and estimates the hop rate
-  (456–578 hops/s measured against 500 true).
+  (494 hops/s on average against 500 true, 456–578 per 0.25 s window).
+- In the RF monitor the double buffer generalizes to a ring of N slots (`-n`, default 4)
+  with a futex wake-up, and the spectra are split between two cores (`-j`). Under
+  bursts of load 2 / 4 / 8 slots lost 74 / 4 / 0 buffers; `-n 2` still runs the test
+  task's own code.
 - Real-time behaviour is measured, not assumed: drawing runs in its own thread so a slow
   terminal never stalls the DSP, and `-r` pins the threads to cores and asks for
   `SCHED_FIFO`. With `-r -k 32`, no buffers are lost even with every core busy.
