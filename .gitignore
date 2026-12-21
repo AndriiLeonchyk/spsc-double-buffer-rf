@@ -11,6 +11,3 @@ rf_monitor/tsan_display.log
 
 # editor settings
 .vscode/
-
-# personal notes, not part of the project
-SKILL.md
